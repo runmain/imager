@@ -156,6 +156,10 @@ pub struct App {
     pub(crate) show_key: bool,
     pub(crate) provider_fetch: HashMap<i64, Fetch>,
     pub(crate) fetch_selection: HashMap<i64, HashSet<String>>,
+    /// 拉取列表的筛选文字（按供应商）；关闭“选择模型”弹窗时清空。
+    pub(crate) model_filter: HashMap<i64, String>,
+    /// 正在显示“选择模型”弹窗的供应商。
+    pub(crate) models_dialog: Option<i64>,
     pub(crate) title_fetch: HashMap<i64, Fetch>,
 
     pub(crate) confirm: Option<Confirm>,
@@ -238,6 +242,8 @@ impl App {
             show_key: false,
             provider_fetch: HashMap::new(),
             fetch_selection: HashMap::new(),
+            model_filter: HashMap::new(),
+            models_dialog: None,
             title_fetch: HashMap::new(),
             confirm: None,
             rename: None,
@@ -962,6 +968,10 @@ impl App {
             return self.report(err);
         }
         self.provider_fetch.remove(&id);
+        self.model_filter.remove(&id);
+        if self.models_dialog == Some(id) {
+            self.close_models_dialog();
+        }
         self.title_fetch.remove(&id);
         self.reload_providers();
         if let Ok(s) = self.db.load_settings() {
@@ -969,6 +979,22 @@ impl App {
         }
         self.selected_provider = self.providers.first().map(|p| p.id);
         self.ensure_chat_model();
+    }
+
+    /// 打开“选择模型”弹窗并开始拉取该供应商的模型列表。
+    pub(crate) fn open_models_dialog(&mut self, provider_id: i64) {
+        self.close_models_dialog();
+        self.models_dialog = Some(provider_id);
+        self.fetch_models(provider_id, ModelsPurpose::Provider);
+    }
+
+    /// 关闭“选择模型”弹窗：丢弃拉取结果、未保存的勾选与筛选文字。
+    pub(crate) fn close_models_dialog(&mut self) {
+        if let Some(id) = self.models_dialog.take() {
+            self.provider_fetch.remove(&id);
+            self.fetch_selection.remove(&id);
+            self.model_filter.remove(&id);
+        }
     }
 
     pub(crate) fn fetch_models(&mut self, provider_id: i64, purpose: ModelsPurpose) {
@@ -1118,11 +1144,16 @@ impl App {
         while let Ok(job) = self.rx.try_recv() {
             match job {
                 Job::Models { provider_id, purpose, result } => {
+                    // 弹窗已关闭（或换了供应商）时丢弃结果，不再弹出
+                    if purpose == ModelsPurpose::Provider && self.models_dialog != Some(provider_id) {
+                        continue;
+                    }
                     let fetch = match result {
                         Ok(list) => {
                             if purpose == ModelsPurpose::Provider {
                                 let saved = self.models.get(&provider_id).cloned().unwrap_or_default();
                                 self.fetch_selection.insert(provider_id, saved.into_iter().collect());
+                                self.model_filter.remove(&provider_id);
                             }
                             Fetch::Done(list)
                         }

@@ -294,6 +294,132 @@ fn add_provider_requires_name() {
     let _ = h.try_snapshot("add_provider_done");
 }
 
+const FIVE_MODELS: &str =
+    r#"{"data":[{"id":"gpt-4o"},{"id":"gpt-4o-mini"},{"id":"gpt-image-1"},{"id":"claude-3"},{"id":"o3"}]}"#;
+
+/// 预置一个指向 `base` 的供应商（可带已保留模型），打开 设置 → 供应商 并点“获取”。
+fn open_models_modal(db_path: &Path, base: &str, saved: &[&str]) -> Harness<'static, App> {
+    {
+        let (db, _) = Db::open(db_path).unwrap();
+        let pid = db.add_provider("网关", base, "sk-test", ProviderKind::OpenAI).unwrap();
+        db.set_provider_models(pid, &saved.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+    }
+    let mut h = harness(db_path);
+    h.run();
+    h.get_by_label("设置").click();
+    h.run();
+    h.get_by_label("供应商").click();
+    h.run();
+    h.get_by_label("获取").click();
+    // 弹窗首帧是不可见的尺寸测量帧；拉取中转圈持续重绘，只能逐帧推进
+    step_until(&mut h, "弹窗打开", |h| h.query_by_label("选择模型 · 网关").is_some());
+    h
+}
+
+fn saved_models(db_path: &Path) -> Vec<String> {
+    let (db, _) = Db::open(db_path).unwrap();
+    let pid = db.list_providers().unwrap()[0].id;
+    let mut saved = db.provider_models(pid).unwrap();
+    saved.sort();
+    saved
+}
+
+// provider-model-filter AC-001~005 / BN-001：点“获取”在弹窗中拉取；按关键字筛选；全选只作用于筛选结果；
+// 保存时被筛掉的已勾选模型不丢失，保存后弹窗关闭
+#[test]
+fn provider_model_filter_select_and_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("t.db");
+    let gw = common::MockServer::start(vec![("/models", common::Reply::json(200, FIVE_MODELS))]);
+    let mut h = open_models_modal(&db_path, &gw.base, &[]);
+    h.get_by_label("选择模型 · 网关");
+    step_until(&mut h, "模型列表拉取", |h| h.query_by_label("gpt-image-1").is_some());
+    h.run();
+
+    // 列表区足够高：筛选框底部到“保存所选”顶部不少于窗口高度的一半
+    let list_h = h.get_by_label("保存所选").rect().top() - h.get_by_label("筛选模型").rect().bottom();
+    assert!(list_h >= 410.0, "列表区高度 {list_h} 应不低于 410");
+
+    // 筛选前先勾选一个之后会被筛掉的模型
+    h.get_by_label("claude-3").click();
+    h.run();
+
+    h.get_by_label("筛选模型").focus();
+    h.run();
+    h.get_by_label("筛选模型").type_text("GPT 4o");
+    h.run();
+    for shown in ["gpt-4o", "gpt-4o-mini"] {
+        assert!(h.query_by_label(shown).is_some(), "{shown} 应显示");
+    }
+    for hidden in ["gpt-image-1", "claude-3", "o3"] {
+        assert!(h.query_by_label(hidden).is_none(), "{hidden} 应被筛掉");
+    }
+    h.get_by_label("显示 2 / 共 5 个模型，已选 1");
+
+    h.get_by_label("全选").click();
+    h.run();
+    h.get_by_label("显示 2 / 共 5 个模型，已选 3");
+
+    // 无匹配：提示可见，清空不影响任何勾选（点“全选”后焦点在按钮上，先回到筛选框）
+    h.get_by_label("筛选模型").focus();
+    h.run();
+    h.get_by_label("筛选模型").type_text("zzz");
+    h.run();
+    h.get_by_label("没有匹配的模型");
+    h.get_by_label("清空").click();
+    h.run();
+    h.get_by_label("显示 0 / 共 5 个模型，已选 3");
+
+    h.get_by_label("保存所选").click();
+    h.run();
+    assert_eq!(saved_models(&db_path), vec!["claude-3", "gpt-4o", "gpt-4o-mini"]);
+    assert!(h.query_by_label("选择模型 · 网关").is_none(), "保存后弹窗关闭");
+}
+
+// provider-model-filter BN-003：取消 / Esc 关闭弹窗不改动已保留模型
+#[test]
+fn provider_models_modal_cancel_keeps_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("t.db");
+    let gw = common::MockServer::start(vec![("/models", common::Reply::json(200, FIVE_MODELS))]);
+    let mut h = open_models_modal(&db_path, &gw.base, &["old-model"]);
+    step_until(&mut h, "模型列表拉取", |h| h.query_by_label("gpt-4o").is_some());
+    h.run();
+    h.get_by_label("选择模型 · 网关");
+    h.get_by_label("gpt-4o").click();
+    h.run();
+    h.get_by_label("取消").click();
+    h.run();
+    assert!(h.query_by_label("选择模型 · 网关").is_none(), "取消后弹窗关闭");
+    assert_eq!(saved_models(&db_path), vec!["old-model"]);
+
+    h.get_by_label("获取").click();
+    step_until(&mut h, "再次拉取", |h| h.query_by_label("gpt-4o").is_some());
+    h.run();
+    h.get_by_label("选择模型 · 网关");
+    h.get_by_label("gpt-4o").click();
+    h.run();
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(h.query_by_label("选择模型 · 网关").is_none(), "Esc 关闭弹窗");
+    assert_eq!(saved_models(&db_path), vec!["old-model"]);
+}
+
+// provider-model-filter AC-005：拉取失败的原因显示在弹窗内，可重试
+#[test]
+fn provider_models_modal_shows_error_and_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("t.db");
+    let gw = common::MockServer::start(vec![("/models", common::Reply::json(500, r#"{"error":"boom"}"#))]);
+    let mut h = open_models_modal(&db_path, &gw.base, &[]);
+    step_until(&mut h, "拉取失败", |h| h.query_by_label_contains("获取模型失败：HTTP 500").is_some());
+    h.get_by_label("选择模型 · 网关");
+    h.get_by_label("重试").click();
+    h.step();
+    step_until(&mut h, "重试请求", |_| gw.recorded().iter().filter(|r| r.path == "/models").count() == 2);
+    step_until(&mut h, "重试失败", |h| h.query_by_label_contains("获取模型失败：HTTP 500").is_some());
+}
+
 fn body_size(h: &Harness<'static, App>) -> f32 {
     h.ctx.global_style().text_styles[&egui::TextStyle::Body].size
 }

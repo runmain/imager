@@ -51,6 +51,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
     confirm_modal(app, ui.ctx());
     rename_modal(app, ui.ctx());
     settings::add_provider_modal(app, ui.ctx());
+    settings::models_modal(app, ui.ctx());
     viewer::draw(app, ui.ctx());
     toast(app, ui.ctx());
 }

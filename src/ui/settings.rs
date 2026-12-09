@@ -501,10 +501,8 @@ fn models_section(app: &mut App, ui: &mut egui::Ui, id: i64) {
         ui.label(RichText::new("模型").small().strong().color(style::MUTED));
         style::pill(ui, &saved.len().to_string(), style::MUTED, style::PANEL_BG);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if matches!(app.provider_fetch.get(&id), Some(Fetch::Loading)) {
-                ui.spinner();
-            } else if ui.add(style::secondary("获取")).clicked() {
-                app.fetch_models(id, ModelsPurpose::Provider);
+            if ui.add(style::secondary("获取")).clicked() {
+                app.open_models_dialog(id);
             }
         });
     });
@@ -533,61 +531,156 @@ fn models_section(app: &mut App, ui: &mut egui::Ui, id: i64) {
             app.set_models(id, rest);
         }
     });
+}
 
-    match app.provider_fetch.get(&id).cloned() {
-        Some(Fetch::Failed(err)) => {
-            ui.label(RichText::new(format!("获取模型失败：{err}")).color(style::ERROR));
-        }
-        Some(Fetch::Done(list)) => {
-            ui.add_space(14.0);
-            let selection = app.fetch_selection.entry(id).or_default();
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("拉取到 {} 个模型，勾选要保留的模型", list.len()))
-                        .small()
-                        .strong()
-                        .color(style::MUTED),
+/// 弹窗宽度与弹窗中除列表区外的高度（标题、筛选框、计数、底部按钮、内边距）。
+const MODELS_MODAL_WIDTH: f32 = 560.0;
+const MODELS_MODAL_CHROME: f32 = 190.0;
+
+enum ModelsAction {
+    Save(Vec<String>),
+    Retry,
+    Close,
+}
+
+/// “选择模型”弹窗：拉取中 / 失败 / 列表三种状态；列表可筛选、勾选，保存后写入已保留模型。
+/// 列表区高度固定（随窗口高度），筛选时弹窗尺寸不跳动。
+pub fn models_modal(app: &mut App, ctx: &egui::Context) {
+    let Some(id) = app.models_dialog else { return };
+    let Some(name) = app.provider(id).map(|p| p.name.clone()) else {
+        return app.close_models_dialog();
+    };
+    let state = app.provider_fetch.get(&id).cloned();
+    let saved = app.models.get(&id).cloned().unwrap_or_default();
+    let body_h = (ctx.content_rect().height() * 0.9 - MODELS_MODAL_CHROME).max(240.0);
+    let mut action = None;
+    let resp = egui::Modal::new(egui::Id::unique("models_dialog")).show(ctx, |ui| {
+        ui.set_width(MODELS_MODAL_WIDTH);
+        ui.heading(format!("选择模型 · {name}"));
+        ui.add_space(6.0);
+        match state {
+            Some(Fetch::Done(list)) => {
+                let query = app.model_filter.entry(id).or_default();
+                let filter = ui.add(
+                    egui::TextEdit::singleline(query)
+                        .hint_text("筛选模型，空格分隔多个关键字")
+                        .desired_width(f32::INFINITY),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(style::secondary("清空")).clicked() {
-                        selection.clear();
-                    }
-                    if ui.add(style::secondary("全选")).clicked() {
-                        selection.extend(list.iter().cloned());
-                    }
+                if ui.memory(|m| m.focused().is_none()) {
+                    filter.request_focus();
+                }
+                let value = query.clone();
+                filter.widget_info(|| {
+                    let mut info = egui::WidgetInfo::text_edit(true, "", &value, "");
+                    info.label = Some("筛选模型".into());
+                    info
                 });
-            });
-            style::card().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical().id_salt("fetched_models").max_height(280.0).show(ui, |ui| {
-                    for m in &list {
-                        let mut on = selection.contains(m);
-                        if ui.checkbox(&mut on, m).changed() {
-                            if on {
-                                selection.insert(m.clone());
-                            } else {
-                                selection.remove(m);
+                let shown: Vec<&String> = list.iter().filter(|m| model_matches(m, &value)).collect();
+                let selection = app.fetch_selection.entry(id).or_default();
+                ui.add_space(4.0);
+                let summary = format!("显示 {} / 共 {} 个模型，已选 {}", shown.len(), list.len(), selection.len());
+                ui.label(RichText::new(summary).small().strong().color(style::MUTED));
+                style::card().inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt("fetched_models")
+                        .max_height(body_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if shown.is_empty() {
+                                ui.label(RichText::new("没有匹配的模型").color(style::MUTED));
                             }
+                            for m in &shown {
+                                let mut on = selection.contains(*m);
+                                if ui.checkbox(&mut on, m.as_str()).changed() {
+                                    if on {
+                                        selection.insert((*m).clone());
+                                    } else {
+                                        selection.remove(*m);
+                                    }
+                                }
+                            }
+                        });
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    // 全选 / 清空只作用于当前显示的模型，被筛掉的模型保持原勾选
+                    if ui.add(style::secondary("全选")).clicked() {
+                        selection.extend(shown.iter().map(|m| (*m).clone()));
+                    }
+                    if ui.add(style::secondary("清空")).clicked() {
+                        for m in &shown {
+                            selection.remove(*m);
                         }
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(style::primary("保存所选")).clicked() {
+                            let mut chosen: Vec<String> =
+                                list.iter().filter(|m| selection.contains(*m)).cloned().collect();
+                            // 已保留但不在本次列表中的模型保持原样，避免误删
+                            chosen.extend(saved.iter().filter(|m| !list.contains(m) && selection.contains(*m)).cloned());
+                            action = Some(ModelsAction::Save(chosen));
+                        }
+                        if ui.add(style::secondary("取消")).clicked() {
+                            action = Some(ModelsAction::Close);
+                        }
+                    });
                 });
-            });
-            let mut chosen: Vec<String> = list.iter().filter(|m| selection.contains(*m)).cloned().collect();
-            // 已保留但不在本次列表中的模型保持原样，避免误删
-            chosen.extend(saved.iter().filter(|m| !list.contains(m) && selection.contains(*m)).cloned());
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.add(style::primary("保存所选")).clicked() {
-                    app.set_models(id, chosen);
-                    app.provider_fetch.remove(&id);
-                }
-                if ui.add(style::secondary("取消")).clicked() {
-                    app.provider_fetch.remove(&id);
-                }
-            });
+            }
+            Some(Fetch::Failed(err)) => {
+                modal_body(ui, body_h, |ui| {
+                    ui.add(egui::Label::new(RichText::new(format!("获取模型失败：{err}")).color(style::ERROR)).wrap());
+                });
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(style::primary("重试")).clicked() {
+                            action = Some(ModelsAction::Retry);
+                        }
+                        if ui.add(style::secondary("取消")).clicked() {
+                            action = Some(ModelsAction::Close);
+                        }
+                    });
+                });
+            }
+            Some(Fetch::Loading) | None => {
+                modal_body(ui, body_h, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("正在获取模型列表…").color(style::MUTED));
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(style::secondary("取消")).clicked() {
+                            action = Some(ModelsAction::Close);
+                        }
+                    });
+                });
+            }
         }
-        _ => {}
+    });
+    if action.is_none() && resp.should_close() {
+        action = Some(ModelsAction::Close);
     }
+    match action {
+        Some(ModelsAction::Save(chosen)) => {
+            app.set_models(id, chosen);
+            app.close_models_dialog();
+        }
+        Some(ModelsAction::Retry) => app.fetch_models(id, ModelsPurpose::Provider),
+        Some(ModelsAction::Close) => app.close_models_dialog(),
+        None => {}
+    }
+}
+
+/// 弹窗主体：与列表状态同高（筛选框 + 计数 + 列表卡片约为 `body_h + 70`），切换状态时弹窗不跳动。
+fn modal_body(ui: &mut egui::Ui, body_h: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let size = egui::vec2(ui.available_width(), body_h + 70.0);
+    ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+        ui.set_min_size(size);
+        add(ui);
+    });
+    ui.add_space(8.0);
 }
 
 /// “添加供应商”窗口：名称必填，Base URL / Key 可稍后在详情页补充。
@@ -646,5 +739,28 @@ pub fn add_provider_modal(app: &mut App, ctx: &egui::Context) {
         }
         Some(false) => {}
         None => app.new_provider = Some(draft),
+    }
+}
+
+/// 模型 ID 是否匹配筛选文字：不区分大小写，按空白拆分的关键字须全部包含；空文字匹配全部。
+fn model_matches(model: &str, query: &str) -> bool {
+    let model = model.to_lowercase();
+    query.split_whitespace().all(|k| model.contains(&k.to_lowercase()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // provider-model-filter AC-001
+    #[test]
+    fn model_matches_all_keywords() {
+        assert!(model_matches("gpt-4o-mini", ""));
+        assert!(model_matches("gpt-4o-mini", "   "));
+        assert!(model_matches("gpt-4o-mini", "4O"));
+        assert!(model_matches("GPT-4o-mini", "gpt 4o"));
+        assert!(model_matches("gpt-4o-mini", "  mini   gpt "));
+        assert!(!model_matches("gpt-image-1", "gpt 4o"));
+        assert!(!model_matches("claude-3", "gpt"));
     }
 }
