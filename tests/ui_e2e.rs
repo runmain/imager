@@ -1,835 +1,1477 @@
-//! UI E2E：通过 egui_kittest 无头驱动真实 App（点击、输入），以 SQLite 中的结果或渲染结果判定。
-
-// 共享的 mock 服务只在 api_mock 中使用，这里只用 tiny_png
-#[allow(dead_code)]
+//! gpui-migration-and-groups：驱动真实 Root 与控件，独立 SQLite 连接复核落盘结果。
+//! 只使用临时目录、回环 HTTP 和 GPUI 测试平台；不轮询 Core 或直接注入后台结果。
 mod common;
 
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use common::{MockServer, Reply, tiny_png};
+use gpui::{
+    Bounds, Entity, EntityInputHandler, Pixels, ScrollDelta, ScrollEvent, TestAppContext,
+    VisualTestContext, point, prelude::*, px, size,
+};
+use gpui_component::{ActiveTheme, Root, ThemeMode};
+use imageclient::{
+    core::{AppCore, Fetch, TalkTab},
+    db::{Db, ProviderKind, Role, Status},
+    gpui_ui::{GroupScope, ImagerView, MoveTarget, composer::ComposerScope, theme},
+};
+use serde_json::{Value, json};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
 
-use eframe::egui;
-use egui_kittest::Harness;
-use egui_kittest::kittest::{By, NodeT, Queryable};
-use imageclient::app::App;
-use imageclient::db::{AssistantResult, Db, ImageRecord, ProviderKind, Role, SentRequest, Status};
+const TOKEN: &str = "local-mock-only";
+const MARKDOWN: &str =
+    "# 标题\n\n回复 **正文**\n\n|列|说明|\n|---|---|\n|值|内容|\n\n~~~rust\nfn main() {}\n~~~";
 
-fn harness(db_path: &std::path::Path) -> Harness<'static, App> {
-    let path = db_path.to_path_buf();
-    Harness::builder().with_size([1280.0, 820.0]).with_theme(egui::Theme::Light).build_eframe(move |cc| {
-        // eframe 原生启动时注册系统字体回退；kittest 不走原生启动，这里按同样方式注册
-        cc.egui_ctx.add_font_provider(std::sync::Arc::new(egui_system_font_provider::SystemFontProvider::new()));
-        let (db, backup) = Db::open(&path).unwrap();
-        App::new(cc.egui_ctx.clone(), db, backup)
-    })
-}
-
-fn provider_names(db_path: &std::path::Path) -> Vec<String> {
-    let (db, _) = Db::open(db_path).unwrap();
-    db.list_providers().unwrap().into_iter().map(|p| p.name).collect()
-}
-
-/// 预置：一个供应商、一个话题、一轮成功生成（图片已落盘）。
-fn seed_success(db_path: &Path, image_dir: &Path) -> PathBuf {
-    let (db, _) = Db::open(db_path).unwrap();
-    let pid = db.add_provider("网关", "http://127.0.0.1:9", "sk-test-SECRET-123", ProviderKind::OpenAI).unwrap();
-    db.set_provider_models(pid, &["gpt-image-1".to_string()]).unwrap();
-    let topic = db.create_topic().unwrap();
-    let sent = SentRequest {
-        provider_id: pid,
-        model_id: "gpt-image-1".into(),
-        size: "1024x1024".into(),
-        request_json: "{}".into(),
-    };
-    let user = db.add_user_message(topic.id, "一只猫", &sent).unwrap();
-    let assistant = db.add_pending_assistant(topic.id, user).unwrap();
-    std::fs::create_dir_all(image_dir).unwrap();
-    let path = image_dir.join("img_test_0.png");
-    std::fs::write(&path, common::tiny_png()).unwrap();
-    db.finish_assistant(
-        assistant,
-        &AssistantResult {
-            status: Status::Success,
-            http_status: Some(200),
-            response_body: Some(r#"{"created":1700000000,"data":[{"b64_json":"<base64 70 bytes -> x>"}]}"#.into()),
-            error: None,
-            failures: Vec::new(),
-            images: vec![ImageRecord {
-                local_path: path.display().to_string(),
-                format: "png".into(),
-                width: Some(2),
-                height: Some(3),
-                source_field: "b64_json".into(),
-                origin: None,
-            }],
-        },
+fn provider(db: &Db, server: &MockServer, kind: ProviderKind, models: &[&str]) -> i64 {
+    let id = db
+        .add_provider(kind.label(), &server.base, TOKEN, kind)
+        .unwrap();
+    db.set_provider_models(
+        id,
+        &models.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
     )
     .unwrap();
-    path
+    id
 }
 
-/// 后台任务（纹理解码、剪贴板图片）在线程中完成，逐帧推进直到条件满足。
-fn step_until(h: &mut Harness<'static, App>, what: &str, mut done: impl FnMut(&Harness<'static, App>) -> bool) {
-    for _ in 0..200 {
-        h.step();
-        if done(h) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    panic!("等待超时：{what}");
+fn gateway() -> MockServer {
+    let png = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, tiny_png());
+    MockServer::start(vec![
+        (
+            "/images/generations",
+            Reply::json(200, &json!({"data":[{"b64_json":png}]}).to_string()),
+        ),
+        (
+            "/responses",
+            Reply::sse(&[
+                (
+                    "response.output_text.delta",
+                    r##"{"type":"response.output_text.delta","delta":"# 标题\n\n"}"##,
+                ),
+                (
+                    "response.output_text.delta",
+                    r##"{"type":"response.output_text.delta","delta":"回复 **正文**\n\n|列|说明|\n|---|---|\n|值|内容|\n\n~~~rust\nfn main() {}\n~~~"}"##,
+                ),
+                (
+                    "response.completed",
+                    r##"{"type":"response.completed","response":{}}"##,
+                ),
+            ]),
+        ),
+    ])
 }
 
-/// 采样点必须是不透明的浅色（kittest 以透明色清屏，未填充背景的面板会是透明 / 深色）。
-fn assert_light(img: &image::RgbaImage, x: u32, y: u32, area: &str) {
-    let p = img.get_pixel(x, y).0;
-    assert!(p[3] == 255 && p[0] > 200 && p[1] > 200 && p[2] > 200, "{area} 背景应为浅色，实际像素 {p:?}");
+struct Ui {
+    view: Entity<ImagerView>,
+    cx: VisualTestContext,
+    dir: TempDir,
 }
 
-// AC-021：聊天区、输入区、供应商列表背景为浅色
-#[test]
-fn backgrounds_are_light() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("t.db");
-    seed_success(&db_path, &dir.path().join("images"));
-    let mut h = harness(&db_path);
-    h.run();
-    let img = h.render().unwrap();
-    let (w, hgt) = (img.width(), img.height());
-    assert_light(&img, w - 40, hgt / 2, "聊天消息区");
-    assert_light(&img, w - 40, hgt - 10, "输入区");
-
-    h.get_by_label("设置").click();
-    h.run();
-    h.get_by_label("供应商").click();
-    h.run();
-    let img = h.render().unwrap();
-    // 设置导航 64 + 设置分类 180 之后是供应商列表（宽 260）
-    assert_light(&img, (64 + 180 + 130) * img.width() / 1280, img.height() - 40, "供应商列表");
-}
-
-/// 是否存在内容包含 `needle` 的文本框（原始结果以只读文本框展示）。
-fn has_text_value(h: &Harness<'static, App>, needle: &str) -> bool {
-    h.query_all(By::new().predicate(|n| n.value().is_some_and(|v| v.contains(needle)))).next().is_some()
-}
-
-fn is_selected(h: &Harness<'static, App>, label: &str) -> bool {
-    h.get_by_label(label).accesskit_node().data().toggled() == Some(egui::accesskit::Toggled::True)
-}
-
-// AC-022：原始结果开关
-#[test]
-fn raw_result_toggle() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("t.db");
-    seed_success(&db_path, &dir.path().join("images"));
-    let mut h = harness(&db_path);
-    h.run();
-    assert!(!has_text_value(&h, "\"created\""), "默认收起");
-    assert!(!is_selected(&h, "原始结果"));
-    h.get_by_label("原始结果").click();
-    h.run();
-    assert!(is_selected(&h, "原始结果"));
-    h.get_by_label_contains("HTTP 200");
-    assert!(has_text_value(&h, "\"created\""), "展开后显示响应体");
-    h.get_by_label("原始结果").click();
-    h.run();
-    assert!(!has_text_value(&h, "\"created\""), "再次点击收起");
-    assert!(!is_selected(&h, "原始结果"));
-}
-
-// AC-023 / BN-012：应用内预览（双击缩略图或“打开图片”，窗口居中、不放大）
-#[test]
-fn builtin_image_viewer() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("t.db");
-    seed_success(&db_path, &dir.path().join("images"));
-    let mut h = harness(&db_path);
-    step_until(&mut h, "缩略图加载", |h| h.query_by_label("缩略图").is_some());
-    h.get_by_label("缩略图").click();
-    step_until(&mut h, "单击缩略图打开预览", |h| h.query_by_label("预览图").is_some());
-    h.get_by_label("2x3");
-    let shown = h.get_by_label("预览图").rect();
-    assert!((shown.width() - 2.0).abs() < 0.5 && (shown.height() - 3.0).abs() < 0.5, "小图保持原尺寸：{shown:?}");
-    h.key_press(egui::Key::Escape);
-    h.run();
-    assert!(h.query_by_label("预览图").is_none(), "Esc 关闭预览");
-
-    h.get_by_label("打开图片").click();
-    step_until(&mut h, "按钮打开预览", |h| h.query_by_label("预览图").is_some());
-    h.get_by_label("关闭").click();
-    h.run();
-    assert!(h.query_by_label("预览图").is_none(), "关闭按钮关闭预览");
-}
-
-#[test]
-fn preview_fits_window() {
-    use imageclient::ui::viewer::fit_size;
-    let max = egui::vec2(800.0, 600.0);
-    assert_eq!(fit_size(egui::vec2(1600.0, 900.0), max), egui::vec2(800.0, 450.0));
-    assert_eq!(fit_size(egui::vec2(1000.0, 2000.0), max), egui::vec2(300.0, 600.0));
-    assert_eq!(fit_size(egui::vec2(200.0, 100.0), max), egui::vec2(200.0, 100.0));
-}
-
-/// 带 40px 红色边框的蓝色测试图：截图中红色像素的范围即预览图实际显示的范围。
-fn bordered_png(w: u32, h: u32) -> Vec<u8> {
-    let img = image::RgbImage::from_fn(w, h, |x, y| {
-        if x < 40 || y < 40 || x >= w - 40 || y >= h - 40 {
-            image::Rgb([230, 20, 20])
-        } else {
-            image::Rgb([40, 90, 220])
-        }
-    });
-    let mut out = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
-    out.into_inner()
-}
-
-/// 截图中鲜红像素的包围盒（像素中心坐标）；遮罩下的缩略图颜色偏暗，不计入。
-fn red_bounds(img: &image::RgbaImage) -> Option<egui::Rect> {
-    let mut r = egui::Rect::NOTHING;
-    for (x, y, p) in img.enumerate_pixels() {
-        let [red, green, blue, _] = p.0;
-        if red > 200 && green < 60 && blue < 60 {
-            r.extend_with(egui::pos2(x as f32 + 0.5, y as f32 + 0.5));
-        }
-    }
-    r.is_positive().then_some(r)
-}
-
-// image-client-mvp AC-023 / AC-028 / BN-014：打开预览即完整显示整张图并水平居中，无需拖动
-// （宽高不为 1000 的大图曾整体偏移并被裁切）
-#[test]
-fn preview_initially_shows_whole_image_centered() {
-    use imageclient::ui::viewer::fit_size;
-    for (w, hgt) in [(1536u32, 1024u32), (1024, 1536)] {
+impl Ui {
+    fn new(cx: &mut TestAppContext, seed: impl FnOnce(&Db)) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("t.db");
-        let path = seed_success(&db_path, &dir.path().join("images"));
-        std::fs::write(&path, bordered_png(w, hgt)).unwrap();
-        let mut h = harness(&db_path);
-        step_until(&mut h, "缩略图加载", |h| h.query_by_label("缩略图").is_some());
-        h.get_by_label("缩略图").click();
-        step_until(&mut h, "预览图加载", |h| h.query_by_label("预览图").is_some());
-        h.run();
-        let img = h.render().unwrap();
-        let shown = red_bounds(&img).expect("预览中应能看到图片的红色边框");
-        // 包围盒取像素中心，四周各差半个像素
-        let size = shown.size() + egui::Vec2::splat(1.0);
-        let expect = fit_size(egui::vec2(w as f32, hgt as f32), egui::vec2(1280.0, 820.0) * 0.8);
-        assert!(
-            (size - expect).abs().max_elem() <= 2.5,
-            "{w}x{hgt}：实际显示 {size:?}，应完整显示为 {expect:?}"
-        );
-        let mid = img.width() as f32 / 2.0;
-        assert!(
-            (shown.center().x - mid).abs() <= 2.5,
-            "{w}x{hgt}：图片中心 x={} 应在窗口中线 {mid}",
-            shown.center().x
-        );
-    }
-}
-
-// AC-024：复制图片写入剪贴板并提示
-#[test]
-fn copy_image_to_clipboard() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("t.db");
-    seed_success(&db_path, &dir.path().join("images"));
-    let mut h = harness(&db_path);
-    h.run();
-    h.get_by_label("复制图片").click();
-    let mut copied = None;
-    step_until(&mut h, "复制图片命令", |h| {
-        copied = h.output().platform_output.commands.iter().find_map(|c| match c {
-            egui::OutputCommand::CopyImage(img) => Some(img.size),
-            _ => None,
+        let (db, backup) = Db::open(&dir.path().join("test.db")).unwrap();
+        let mut settings = db.load_settings().unwrap();
+        settings.image_dir = dir.path().join("images").display().to_string();
+        db.save_settings(&settings).unwrap();
+        seed(&db);
+        // Core 使用独立线程处理阻塞 I/O，允许这些线程唤醒真实 GPUI 通知通道。
+        cx.update(|cx| cx.background_executor().allow_parking());
+        cx.update(gpui_component::init);
+        let mut view = None;
+        let handle = cx.open_window(size(px(1280.), px(820.)), |w, cx| {
+            let app = cx.new(|cx| ImagerView::new(db, backup, w, cx));
+            view = Some(app.clone());
+            Root::new(app, w, cx)
         });
-        copied.is_some()
+        let mut ui = Self {
+            view: view.unwrap(),
+            cx: VisualTestContext::from_window(handle.into(), cx),
+            dir,
+        };
+        ui.draw();
+        ui
+    }
+
+    fn with_gateway(cx: &mut TestAppContext, server: &MockServer) -> Self {
+        Self::new(cx, |db| {
+            provider(
+                db,
+                server,
+                ProviderKind::OpenAI,
+                &["gpt-IMAGE-1", "Sora-Video-2", "text"],
+            );
+        })
+    }
+
+    fn reopen(&self) -> Db {
+        let (db, backup) = Db::open(&self.dir.path().join("test.db")).unwrap();
+        assert!(backup.is_none());
+        db
+    }
+
+    fn draw(&mut self) {
+        self.cx.run_until_parked();
+        self.cx.update(|w, cx| w.draw(cx).clear(cx));
+        self.cx.run_until_parked();
+    }
+
+    fn wait_for(&mut self, what: &str, mut ready: impl FnMut(&mut Self) -> bool) {
+        let start = Instant::now();
+        loop {
+            self.draw();
+            if ready(self) {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "等待超时：{what}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn read<T>(&self, f: impl FnOnce(&AppCore) -> T) -> T {
+        self.view.read_with(&self.cx, |v, _| f(&v.core))
+    }
+
+    fn bounds(&mut self, selector: &'static str) -> Bounds<Pixels> {
+        let b = self
+            .cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("未绘制 {selector}"));
+        let viewport = self.cx.update(|w, _| w.viewport_size());
+        assert!(
+            b.size.width > px(0.)
+                && b.size.height > px(0.)
+                && b.left() >= px(0.)
+                && b.top() >= px(0.)
+                && b.right() <= viewport.width
+                && b.bottom() <= viewport.height,
+            "{selector} 越界：{b:?} / {viewport:?}"
+        );
+        b
+    }
+
+    // Compare the actual quad painted in the target bounds, not the palette alone.
+    fn assert_fill(&mut self, selector: &'static str, expected: gpui::Hsla) {
+        let bounds = self.bounds(selector);
+        self.cx.update(|w, _| {
+            let target = bounds.scale(w.scale_factor());
+            let fill = w
+                .painted_quads()
+                .iter()
+                .rev()
+                .find(|q| q.bounds == target)
+                .and_then(|q| q.background.as_solid());
+            assert_eq!(fill, Some(expected), "{selector} {bounds:?}");
+        });
+    }
+
+    fn icons(&mut self, actions: &[(&'static str, &str)]) {
+        self.cx.simulate_accessibility_activation();
+        self.draw();
+        let json = self.cx.update(|w, _| w.debug_a11y_tree_json().unwrap());
+        let tree: Value = serde_json::from_str(&json).unwrap();
+        for &(selector, label) in actions {
+            let bounds = self.bounds(selector);
+            assert_eq!(bounds.size, size(px(28.), px(28.)), "{selector}");
+            assert!(
+                tree["nodes"].as_object().unwrap().values().any(|n| {
+                    let a = &n["aria"];
+                    a["role"] == "Button" && a["label"] == label && a["description"] == label
+                }),
+                "缺少图标的可访问名称或提示：{label}"
+            );
+        }
+    }
+
+    fn click(&mut self, selector: &'static str) {
+        let position = self.bounds(selector).center();
+        self.cx.simulate_click(position, Default::default());
+        self.draw();
+    }
+
+    fn right_click(&mut self, selector: &'static str) {
+        let at = self.bounds(selector).center();
+        self.cx.simulate_mouse_move(at, None, Default::default());
+        self.cx
+            .simulate_mouse_down(at, gpui::MouseButton::Right, Default::default());
+        self.cx
+            .simulate_mouse_up(at, gpui::MouseButton::Right, Default::default());
+        self.draw();
+    }
+
+    fn key(&mut self, keys: &str) {
+        self.cx.simulate_keystrokes(keys);
+        self.draw();
+    }
+
+    fn chat(&mut self) {
+        self.click("nav-chat");
+        self.click("chat-assistant-1");
+        assert_eq!(self.read(|c| c.talk_tab), TalkTab::Conversations);
+    }
+
+    fn paste(&mut self, scope: ComposerScope, text: &str) {
+        self.cx.update(|w, cx| {
+            let editor = self.view.read(cx).composer(scope).read(cx).input.clone();
+            editor.update(cx, |i, cx| {
+                i.focus(w, cx);
+                i.replace_text_in_range(None, text, w, cx);
+            });
+        });
+        self.draw();
+    }
+
+    fn draft(&self, scope: ComposerScope) -> String {
+        self.view.read_with(&self.cx, |v, cx| {
+            v.composer(scope)
+                .read(cx)
+                .input
+                .read(cx)
+                .value()
+                .to_string()
+        })
+    }
+
+    fn edit(&mut self, field: &str, text: &str) {
+        self.cx.update(|w, cx| {
+            let inputs = &self.view.read(cx).settings_state.inputs;
+            inputs[field].clone().update(cx, |i, cx| {
+                i.focus(w, cx);
+                i.replace_text_in_range(Some(0..i.value().encode_utf16().count()), text, w, cx);
+            });
+        });
+        self.draw();
+    }
+
+    fn wait_sent(&mut self, scope: ComposerScope, count: usize) {
+        self.wait_for("接收并持久化回复", |ui| {
+            ui.read(|c| match scope {
+                ComposerScope::Image => c.messages.len() == count && !c.is_generating(),
+                ComposerScope::Chat => c.chat_messages.len() == count && !c.is_chatting(),
+            })
+        });
+        self.read(|c| {
+            let status = match scope {
+                ComposerScope::Image => c.messages[count - 1].status,
+                ComposerScope::Chat => c.chat_messages[count - 1].status,
+            };
+            assert_eq!(status, Status::Success);
+        });
+        assert_eq!(self.draft(scope), "");
+    }
+}
+
+// AC-001 / BN-001：输入区与按钮的实际布局、滚动和发送必须同时成立。
+#[gpui::test]
+fn long_input_can_send_on_both_pages_at_minimum_size(cx: &mut TestAppContext) {
+    let server = gateway();
+    let mut ui = Ui::with_gateway(cx, &server);
+    ui.click("nav-settings");
+    ui.click("settings-preferences");
+    ui.click("font-slider");
+    ui.key("end");
+    assert_eq!(ui.reopen().load_settings().unwrap().ui_font_size, 18);
+    let text = "中文长文本 mixed text\n".repeat(100);
+    for (scope, card, action) in [
+        (ComposerScope::Image, "image-composer", "image-send"),
+        (ComposerScope::Chat, "chat-composer", "chat-send"),
+    ] {
+        if scope == ComposerScope::Image {
+            ui.click("nav-image")
+        } else {
+            ui.chat()
+        }
+        ui.cx.simulate_resize(size(px(900.), px(600.)));
+        ui.draw();
+        let initial = ui.bounds(card).size.height;
+        ui.paste(scope, &text);
+        for (w, h, max) in [(1280., 820., 220.), (900., 600., 168.)] {
+            ui.cx.simulate_resize(size(px(w), px(h)));
+            ui.draw();
+            let outer = ui.bounds(card);
+            let send = ui.bounds(action);
+            assert!(outer.size.height > initial && outer.size.height <= px(max));
+            assert!(send.left() >= outer.left() && send.top() >= outer.top());
+            assert!(send.right() <= outer.right() && send.bottom() <= outer.bottom());
+            ui.view.read_with(&ui.cx, |v, cx| {
+                assert_eq!(cx.theme().font_size, px(18.));
+                let input = v.composer(scope).read(cx).input.read(cx);
+                let b = input.input_bounds();
+                assert!(b.top() >= outer.top() && b.bottom() <= outer.bottom());
+                assert!(b.left() >= outer.left() && b.right() <= outer.right());
+                assert!(
+                    outer.right() - b.right() <= px(12.) && b.left() - outer.left() <= px(12.),
+                    "编辑区没有占满输入舱：{b:?} / {outer:?}"
+                );
+                assert!(b.bottom() <= send.top(), "编辑区与悬浮按钮重叠");
+                assert!((outer.right() - send.right() - px(14.)).abs() <= px(2.));
+                assert!((outer.bottom() - send.bottom() - px(8.)).abs() <= px(2.));
+                assert!((px(28.)..=px(30.)).contains(&send.size.height));
+                assert!(input.scroll_offset().y < px(0.));
+                assert!(input.visible_row_range().unwrap().len() < 100);
+                // cursor_layout 使用内容坐标，绘制光标时才应用竖直滚动偏移。
+                let (mut caret, _) = input.cursor_layout().expect("长文本末行光标");
+                caret.origin.y += input.scroll_offset().y;
+                assert!(
+                    caret.top() >= b.top() - px(2.)
+                        && caret.bottom() <= b.bottom() + px(2.)
+                        && caret.bottom() <= send.top(),
+                    "末行光标不可见或被发送按钮遮挡：{caret:?} / {b:?} / {send:?}"
+                );
+                assert!(input.content_height_f64() > f64::from(max));
+            });
+        }
+        ui.click(action);
+        ui.wait_sent(scope, 2);
+        assert_eq!(ui.bounds(card).size.height, initial);
+        let request: Value = serde_json::from_str(&server.recorded().last().unwrap().body).unwrap();
+        let prompt = if scope == ComposerScope::Image {
+            &request["prompt"]
+        } else {
+            &request["input"][0]["content"][0]["text"]
+        };
+        assert_eq!(prompt, text.trim());
+    }
+    assert_eq!(server.recorded().len(), 2);
+}
+
+// AC-002 / BN-002：通过侧栏切换、删除，再以“新建”创建不同 ID。
+#[gpui::test]
+fn sidebar_switch_delete_and_new_reset_only_the_deleted_draft(cx: &mut TestAppContext) {
+    let mut ui = Ui::new(cx, |db| {
+        let aid = db.list_assistants().unwrap()[0].id;
+        for _ in 0..2 {
+            db.create_topic().unwrap();
+            db.create_conversation(aid).unwrap();
+        }
     });
-    assert_eq!(copied, Some([2, 3]), "剪贴板写入原图尺寸");
-    h.run();
-    h.get_by_label("已复制图片");
-}
-
-// AC-001 / v0.8：添加供应商必须填写名称
-#[test]
-fn add_provider_requires_name() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("t.db");
-    let mut h = harness(&db_path);
-    h.run();
-
-    h.get_by_label("设置").click();
-    h.run();
-    h.get_by_label("供应商").click();
-    h.run();
-    h.get_by_label("+ 添加供应商").click();
-    h.run();
-
-    // 名称为空：提示可见，“添加”不可用，点击也不会落库
-    h.get_by_label("请填写供应商名称");
-    let add = h.get_by_label("添加");
-    assert!(add.accesskit_node().is_disabled(), "添加按钮在名称为空时应禁用");
-    add.click();
-    h.run();
-    assert!(provider_names(&db_path).is_empty(), "名称为空不应创建供应商");
-
-    // 只输入空白同样不可提交
-    h.get_by_label("名称 *").focus();
-    h.run();
-    h.get_by_label("名称 *").type_text("   ");
-    h.run();
-    assert!(h.get_by_label("添加").accesskit_node().is_disabled());
-
-    // 填写名称后可添加，名称去掉首尾空白
-    h.get_by_label("名称 *").type_text("我的网关 ");
-    h.run();
-    let add = h.get_by_label("添加");
-    assert!(!add.accesskit_node().is_disabled());
-    add.click();
-    h.run();
-    assert_eq!(provider_names(&db_path), vec!["我的网关".to_string()]);
-    assert!(h.query_by_label("名称 *").is_none(), "添加后窗口关闭");
-
-    let _ = h.try_snapshot("add_provider_done");
-}
-
-const FIVE_MODELS: &str =
-    r#"{"data":[{"id":"gpt-4o"},{"id":"gpt-4o-mini"},{"id":"gpt-image-1"},{"id":"claude-3"},{"id":"o3"}]}"#;
-
-/// 预置一个指向 `base` 的供应商（可带已保留模型），打开 设置 → 供应商 并点“获取”。
-fn open_models_modal(db_path: &Path, base: &str, saved: &[&str]) -> Harness<'static, App> {
-    {
-        let (db, _) = Db::open(db_path).unwrap();
-        let pid = db.add_provider("网关", base, "sk-test", ProviderKind::OpenAI).unwrap();
-        db.set_provider_models(pid, &saved.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+    let long = "discard me\n".repeat(90);
+    for (scope, card) in [
+        (ComposerScope::Image, "image-composer"),
+        (ComposerScope::Chat, "chat-composer"),
+    ] {
+        if scope == ComposerScope::Chat {
+            ui.chat()
+        }
+        ui.click("select-entry-1");
+        let initial = ui.bounds(card).size.height;
+        ui.paste(scope, &long);
+        assert!(ui.bounds(card).size.height > initial);
+        ui.click("select-entry-2");
+        assert_eq!(ui.draft(scope), "");
+        ui.paste(scope, "B");
+        ui.click("select-entry-1");
+        assert_eq!(ui.draft(scope), long);
+        ui.click("entry-menu-1");
+        ui.key("up enter");
+        ui.click("confirm-delete");
+        assert_eq!(ui.draft(scope), "B");
+        ui.read(|c| match scope {
+            ComposerScope::Image => assert_eq!(c.topic_drafts.get(Some(1)), ""),
+            ComposerScope::Chat => assert_eq!(c.conversation_drafts.get(Some(1)), ""),
+        });
+        ui.click("entry-menu-2");
+        ui.key("up enter");
+        ui.click("confirm-delete");
+        ui.click("new-entry");
+        assert_eq!(ui.draft(scope), "");
+        assert_eq!(ui.bounds(card).size.height, initial);
+        ui.view.read_with(&ui.cx, |v, cx| {
+            let id = match scope {
+                ComposerScope::Image => v.core.current_topic,
+                ComposerScope::Chat => v.core.current_conversation,
+            };
+            assert!(id.unwrap() > 2);
+            assert_eq!(
+                v.composer(scope).read(cx).input.read(cx).scroll_offset(),
+                point(px(0.), px(0.))
+            );
+        });
     }
-    let mut h = harness(db_path);
-    h.run();
-    h.get_by_label("设置").click();
-    h.run();
-    h.get_by_label("供应商").click();
-    h.run();
-    h.get_by_label("获取").click();
-    // 弹窗首帧是不可见的尺寸测量帧；拉取中转圈持续重绘，只能逐帧推进
-    step_until(&mut h, "弹窗打开", |h| h.query_by_label("选择模型 · 网关").is_some());
-    h
 }
 
-fn saved_models(db_path: &Path) -> Vec<String> {
-    let (db, _) = Db::open(db_path).unwrap();
-    let pid = db.list_providers().unwrap()[0].id;
-    let mut saved = db.provider_models(pid).unwrap();
-    saved.sort();
-    saved
-}
-
-// provider-model-filter AC-001~005 / BN-001：点“获取”在弹窗中拉取；按关键字筛选；全选只作用于筛选结果；
-// 保存时被筛掉的已勾选模型不丢失，保存后弹窗关闭
-#[test]
-fn provider_model_filter_select_and_save() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("t.db");
-    let gw = common::MockServer::start(vec![("/models", common::Reply::json(200, FIVE_MODELS))]);
-    let mut h = open_models_modal(&db_path, &gw.base, &[]);
-    h.get_by_label("选择模型 · 网关");
-    step_until(&mut h, "模型列表拉取", |h| h.query_by_label("gpt-image-1").is_some());
-    h.run();
-
-    // 列表区足够高：筛选框底部到“保存所选”顶部不少于窗口高度的一半
-    let list_h = h.get_by_label("保存所选").rect().top() - h.get_by_label("筛选模型").rect().bottom();
-    assert!(list_h >= 410.0, "列表区高度 {list_h} 应不低于 410");
-
-    // 筛选前先勾选一个之后会被筛掉的模型
-    h.get_by_label("claude-3").click();
-    h.run();
-
-    h.get_by_label("筛选模型").focus();
-    h.run();
-    h.get_by_label("筛选模型").type_text("GPT 4o");
-    h.run();
-    for shown in ["gpt-4o", "gpt-4o-mini"] {
-        assert!(h.query_by_label(shown).is_some(), "{shown} 应显示");
-    }
-    for hidden in ["gpt-image-1", "claude-3", "o3"] {
-        assert!(h.query_by_label(hidden).is_none(), "{hidden} 应被筛掉");
-    }
-    h.get_by_label("显示 2 / 共 5 个模型，已选 1");
-
-    h.get_by_label("全选").click();
-    h.run();
-    h.get_by_label("显示 2 / 共 5 个模型，已选 3");
-
-    // 无匹配：提示可见，清空不影响任何勾选（点“全选”后焦点在按钮上，先回到筛选框）
-    h.get_by_label("筛选模型").focus();
-    h.run();
-    h.get_by_label("筛选模型").type_text("zzz");
-    h.run();
-    h.get_by_label("没有匹配的模型");
-    h.get_by_label("清空").click();
-    h.run();
-    h.get_by_label("显示 0 / 共 5 个模型，已选 3");
-
-    h.get_by_label("保存所选").click();
-    h.run();
-    assert_eq!(saved_models(&db_path), vec!["claude-3", "gpt-4o", "gpt-4o-mini"]);
-    assert!(h.query_by_label("选择模型 · 网关").is_none(), "保存后弹窗关闭");
-}
-
-// provider-model-filter BN-003：取消 / Esc 关闭弹窗不改动已保留模型
-#[test]
-fn provider_models_modal_cancel_keeps_saved() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("t.db");
-    let gw = common::MockServer::start(vec![("/models", common::Reply::json(200, FIVE_MODELS))]);
-    let mut h = open_models_modal(&db_path, &gw.base, &["old-model"]);
-    step_until(&mut h, "模型列表拉取", |h| h.query_by_label("gpt-4o").is_some());
-    h.run();
-    h.get_by_label("选择模型 · 网关");
-    h.get_by_label("gpt-4o").click();
-    h.run();
-    h.get_by_label("取消").click();
-    h.run();
-    assert!(h.query_by_label("选择模型 · 网关").is_none(), "取消后弹窗关闭");
-    assert_eq!(saved_models(&db_path), vec!["old-model"]);
-
-    h.get_by_label("获取").click();
-    step_until(&mut h, "再次拉取", |h| h.query_by_label("gpt-4o").is_some());
-    h.run();
-    h.get_by_label("选择模型 · 网关");
-    h.get_by_label("gpt-4o").click();
-    h.run();
-    h.key_press(egui::Key::Escape);
-    h.run();
-    assert!(h.query_by_label("选择模型 · 网关").is_none(), "Esc 关闭弹窗");
-    assert_eq!(saved_models(&db_path), vec!["old-model"]);
-}
-
-// provider-model-filter AC-005：拉取失败的原因显示在弹窗内，可重试
-#[test]
-fn provider_models_modal_shows_error_and_retries() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("t.db");
-    let gw = common::MockServer::start(vec![("/models", common::Reply::json(500, r#"{"error":"boom"}"#))]);
-    let mut h = open_models_modal(&db_path, &gw.base, &[]);
-    step_until(&mut h, "拉取失败", |h| h.query_by_label_contains("获取模型失败：HTTP 500").is_some());
-    h.get_by_label("选择模型 · 网关");
-    h.get_by_label("重试").click();
-    h.step();
-    step_until(&mut h, "重试请求", |_| gw.recorded().iter().filter(|r| r.path == "/models").count() == 2);
-    step_until(&mut h, "重试失败", |h| h.query_by_label_contains("获取模型失败：HTTP 500").is_some());
-}
-
-fn body_size(h: &Harness<'static, App>) -> f32 {
-    h.ctx.global_style().text_styles[&egui::TextStyle::Body].size
-}
-
-/// 打开 设置 → 偏好设置。
-fn open_preferences(h: &mut Harness<'static, App>) {
-    h.get_by_label("设置").click();
-    h.run();
-    h.get_by_label("偏好设置").click();
-    h.run();
-}
-
-// AC-026：界面字号即时生效并持久化；启动时按偏好应用
-#[test]
-fn font_size_applies() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("t.db");
-    {
-        let (db, _) = Db::open(&db_path).unwrap();
-        let mut s = db.load_settings().unwrap();
-        s.ui_font_size = 16;
-        db.save_settings(&s).unwrap();
-    }
-    let mut h = harness(&db_path);
-    h.run();
-    assert_eq!(body_size(&h), 16.0, "启动时应用已保存的字号");
-
-    open_preferences(&mut h);
-    h.get_by_label("界面字号").set_value_accesskit(17.0);
-    h.run();
-    assert_eq!(body_size(&h), 17.0, "拖动后立即生效");
-    let (db, _) = Db::open(&db_path).unwrap();
-    assert_eq!(db.load_settings().unwrap().ui_font_size, 17, "写入偏好");
-}
-
-// AC-025 / BN-013：已保存的字体不存在时回退系统字体并提示，偏好值不被改写
-#[test]
-fn ui_font_fallback_when_missing() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("t.db");
-    {
-        let (db, _) = Db::open(&db_path).unwrap();
-        let mut s = db.load_settings().unwrap();
-        s.ui_font = Some("不存在的字体XYZ".into());
-        db.save_settings(&s).unwrap();
-    }
-    let mut h = harness(&db_path);
-    step_until(&mut h, "字体不可用提示", |h| {
-        h.query_by_label_contains("界面字体「不存在的字体XYZ」不可用").is_some()
+// 右键作用于指针所在行，不应切换会话、折叠分组或更改未提交的草稿。
+#[gpui::test]
+fn grouped_row_context_menus_preserve_selection_and_draft(cx: &mut TestAppContext) {
+    let mut ui = Ui::new(cx, |db| {
+        let aid = db.list_assistants().unwrap()[0].id;
+        for _ in 0..2 {
+            db.create_topic().unwrap();
+            db.create_conversation(aid).unwrap();
+        }
     });
-    let (db, _) = Db::open(&db_path).unwrap();
-    assert_eq!(db.load_settings().unwrap().ui_font.as_deref(), Some("不存在的字体XYZ"));
-
-    // 偏好设置中可见字体下拉，当前值显示保存的名称
-    open_preferences(&mut h);
-    h.get_by_label("界面字体");
-}
-
-// AC-027：尺寸为分段控件，点击即切换
-#[test]
-fn segmented_size_picker() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("t.db");
-    seed_success(&db_path, &dir.path().join("images"));
-    let mut h = harness(&db_path);
-    h.run();
-    assert!(is_selected(&h, "1024x1024"));
-    assert!(!is_selected(&h, "2048x2048"));
-    h.get_by_label("2048x2048").click();
-    h.run();
-    assert!(is_selected(&h, "2048x2048"));
-    assert!(!is_selected(&h, "1024x1024"));
-}
-#[test]
-fn custom_size_picker() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("t.db");
-    seed_success(&db_path, &dir.path().join("images"));
-    let mut h = harness(&db_path);
-    h.run();
-
-    // 默认是 1024x1024
-    assert!(is_selected(&h, "1024x1024"));
-
-    // 点击 2048x2048 分段，分段选中
-    h.get_by_label("2048x2048").click();
-    h.run();
-    assert!(is_selected(&h, "2048x2048"));
-
-    // 修改自定义宽高并提交
-    h.state_mut().set_custom_size_for_test("128", "128");
-    h.run();
-
-    assert_eq!(h.state().chat_size_str(), "128x128");
-    // 不在预设中，分段控件全未选中
-    assert!(!is_selected(&h, "1024x1024"));
-    assert!(!is_selected(&h, "2048x2048"));
-    assert!(!is_selected(&h, "4096x4096"));
-
-    // 再次点击预设 1024x1024，同步更新自定义输入框
-    h.get_by_label("1024x1024").click();
-    h.run();
-    assert!(is_selected(&h, "1024x1024"));
-    assert_eq!(h.state().custom_size_pair(), ("1024", "1024"));
-}
-
-// ---------- assistant-chat ----------
-
-/// 预置一个指向 mock 网关的供应商（含一个保留模型），返回供应商 id。
-fn seed_chat_provider(db_path: &Path, base: &str, kind: ProviderKind) -> i64 {
-    let (db, _) = Db::open(db_path).unwrap();
-    let pid = db.add_provider("网关", base, "sk-test-SECRET-123", kind).unwrap();
-    db.set_provider_models(pid, &["chat-model".to_string()]).unwrap();
-    pid
-}
-
-#[test]
-fn chat_models_exclude_image_video() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("t.db");
-    {
-        let (db, _) = Db::open(&db_path).unwrap();
-        let pid = db.add_provider("网关", "http://127.0.0.1:9", "sk-test", ProviderKind::OpenAI).unwrap();
-        db.set_provider_models(pid, &["gpt-image-1".to_string(), "Sora-Video-2".to_string(), "gpt-4o".to_string()])
-            .unwrap();
+    for scope in [ComposerScope::Image, ComposerScope::Chat] {
+        if scope == ComposerScope::Chat {
+            ui.chat();
+        }
+        ui.click("select-entry-2");
+        ui.paste(scope, "第二条的草稿");
+        ui.click("new-group");
+        ui.cx.simulate_input("   ");
+        ui.draw();
+        ui.click("modal-save");
+        assert!(ui.view.read_with(&ui.cx, |v, _| v.create_group.is_some()));
+        ui.cx.simulate_input("备选");
+        ui.draw();
+        ui.click("modal-save");
+        ui.right_click("toggle-group-2");
+        ui.key("up enter");
+        ui.read(|core| {
+            let expected = match scope {
+                ComposerScope::Image => GroupScope::Image,
+                ComposerScope::Chat => GroupScope::Chat,
+            };
+            assert_eq!(core.confirm, Some(expected.delete_confirm(2)));
+        });
+        ui.click("modal-cancel");
+        ui.right_click("select-entry-1");
+        ui.key("up up enter");
+        ui.view.read_with(&ui.cx, |v, _| {
+            let (target, active) = match scope {
+                ComposerScope::Image => (MoveTarget::Topic(1), v.core.current_topic),
+                ComposerScope::Chat => (MoveTarget::Conversation(1), v.core.current_conversation),
+            };
+            assert_eq!(v.move_group.as_ref().unwrap().target, target);
+            assert_eq!(active, Some(2));
+            let groups = v.groups(target.scope());
+            assert_eq!(groups.len(), 2);
+            assert!(!groups[1].collapsed);
+        });
+        ui.click("modal-cancel");
+        assert_eq!(ui.draft(scope), "第二条的草稿");
     }
-    let mut h = harness(&db_path);
-    h.run();
-    h.get_by_label("聊天").click();
-    h.run();
-    // 默认选中首个聊天模型，而非排在前面的生图 / 视频模型
-    h.get_by_value("gpt-4o").click();
-    h.run();
-    assert!(h.query_by_label("网关 / gpt-4o").is_some());
-    assert!(h.query_by_label("网关 / gpt-image-1").is_none());
-    assert!(h.query_by_label("网关 / Sora-Video-2").is_none());
 }
 
-#[test]
-fn chat_conversation_gets_generated_title() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("t.db");
-    let chat = common::MockServer::start(vec![(
-        "/messages",
-        common::Reply::sse(&[
-            ("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"你好"}}"#),
-            ("message_stop", r#"{"type":"message_stop"}"#),
-        ]),
+// AC-003..005 / BN-003..004：真实分组菜单与移动弹窗，重开库核对持久化。
+// v2 升级逐列比对及事务回滚由 tests/repo.rs 的固定旧库夹具覆盖。
+#[gpui::test]
+fn group_actions_rehome_generated_images_and_replies_without_data_loss(cx: &mut TestAppContext) {
+    let server = gateway();
+    let mut ui = Ui::with_gateway(cx, &server);
+    for scope in [GroupScope::Image, GroupScope::Chat] {
+        let (editor, send, target) = match scope {
+            GroupScope::Image => (ComposerScope::Image, "image-send", MoveTarget::Topic(1)),
+            GroupScope::Chat => {
+                ui.chat();
+                (
+                    ComposerScope::Chat,
+                    "chat-send",
+                    MoveTarget::Conversation(1),
+                )
+            }
+        };
+        ui.click("new-entry");
+        ui.paste(editor, "保留原始消息");
+        ui.click(send);
+        ui.wait_sent(editor, 2);
+        let group_id = |db: &Db| match target {
+            MoveTarget::Topic(id) => db.get_topic(id).unwrap().unwrap().group_id,
+            MoveTarget::Conversation(id) => db.get_conversation(id).unwrap().unwrap().group_id,
+            MoveTarget::TopicGroup(_) | MoveTarget::ConversationGroup(_) => {
+                panic!("预期移动话题或对话，实际为 {target:?}")
+            }
+        };
+        let db = ui.reopen();
+        let home = group_id(&db);
+        match scope {
+            GroupScope::Image => {
+                assert_eq!(home, db.default_topic_group_id().unwrap());
+                assert!(db.delete_topic_group(home).is_err());
+            }
+            GroupScope::Chat => {
+                assert_eq!(home, db.default_conversation_group_id(1).unwrap());
+                assert!(db.delete_conversation_group(home).is_err());
+            }
+        }
+        ui.view.update(&mut ui.cx, |v, cx| {
+            v.open_confirm(scope.delete_confirm(home), cx);
+            assert!(v.core.confirm.is_none());
+        });
+        ui.paste(editor, "保留草稿");
+        ui.click("new-group");
+        ui.cx.simulate_input("初稿");
+        ui.key("enter");
+        ui.click("group-menu-2");
+        ui.key("down down enter");
+        let name = ui.view.read_with(&ui.cx, |v, _| {
+            v.rename_input.as_ref().unwrap().input.clone()
+        });
+        ui.cx.update(|w, cx| {
+            name.update(cx, |i, cx| {
+                assert_eq!(i.value(), "初稿");
+                i.replace_text_in_range(Some(0..2), "归档", w, cx);
+            })
+        });
+        ui.key("enter");
+        ui.click("toggle-group-2");
+        let persisted = ui.reopen();
+        let (id, name, collapsed) = match scope {
+            GroupScope::Image => {
+                let g = persisted.list_topic_groups().unwrap().remove(1);
+                (g.id, g.name, g.collapsed)
+            }
+            GroupScope::Chat => {
+                let g = persisted.list_conversation_groups(1).unwrap().remove(1);
+                (g.id, g.name, g.collapsed)
+            }
+        };
+        assert_eq!(name, "归档");
+        assert!(collapsed);
+        for dest in [id, home, id] {
+            ui.click("entry-menu-1");
+            ui.key("up up enter");
+            ui.click("move-destination");
+            assert_eq!(group_id(&ui.reopen()), dest);
+            ui.view.read_with(&ui.cx, |v, _| {
+                let row = &v.sidebar_entries(scope)[0];
+                assert!(row.selected && row.target == target);
+                assert_eq!(row.group_id, dest);
+                assert!(!v.groups(scope)[1].collapsed);
+            });
+            assert_eq!(ui.draft(editor), "保留草稿");
+        }
+        let before = db.list_messages(1).unwrap();
+        let chats = db.list_chat_messages(1).unwrap();
+        ui.click("group-menu-2");
+        ui.key("up enter");
+        assert_eq!(group_id(&db), id, "仍需确认");
+        ui.click("confirm-delete");
+        let db = ui.reopen();
+        assert_eq!(group_id(&db), home);
+        assert_eq!(ui.draft(editor), "保留草稿");
+        assert_eq!(db.list_messages(1).unwrap(), before);
+        assert_eq!(db.list_chat_messages(1).unwrap(), chats);
+        assert_eq!(
+            std::fs::read(&before[1].images[0].local_path).unwrap(),
+            tiny_png()
+        );
+        ui.view.read_with(&ui.cx, |v, _| {
+            let groups = v.groups(scope);
+            assert_eq!(groups.len(), 1);
+            assert!(groups[0].is_default && groups[0].id == home);
+        });
+    }
+}
+
+// AC-006：生成请求、独立下载、原始结果、缩略图及预览完整链路。
+#[gpui::test]
+fn generate_download_preview_zoom_reset_and_close(cx: &mut TestAppContext) {
+    let files = MockServer::start(vec![("/sample.png", Reply::bytes("image/png", tiny_png()))]);
+    let body = json!({"data":[{"url":format!("{}/sample.png",files.base)}]});
+    let server = MockServer::start(vec![(
+        "/images/generations",
+        Reply::json(200, &body.to_string()),
     )]);
-    let titler = common::MockServer::start(vec![("/responses", common::Reply::json(200, r#"{"output_text":"问候对话"}"#))]);
-    seed_chat_provider(&db_path, &chat.base, ProviderKind::Anthropic);
-    {
-        let (db, _) = Db::open(&db_path).unwrap();
-        let tp = db.add_provider("标题网关", &titler.base, "sk-title", ProviderKind::OpenAI).unwrap();
-        db.set_provider_models(tp, &["title-model".to_string()]).unwrap();
-        let mut s = db.load_settings().unwrap();
-        s.title_provider_id = Some(tp);
-        s.title_model_id = "title-model".into();
-        db.save_settings(&s).unwrap();
-    }
-    let mut h = harness(&db_path);
-    h.run();
-    open_default_assistant(&mut h);
-    h.get_by_label("+ 新建").click();
-    h.run();
-    chat_send(&mut h, "你好呀");
-
-    let titled = |_: &Harness<'static, App>| {
-        let (db, _) = Db::open(&db_path).unwrap();
-        let def = db.list_assistants().unwrap().remove(0);
-        db.list_conversations(def.id).unwrap().first().is_some_and(|c| c.title == "问候对话")
-    };
-    step_until(&mut h, "对话标题生成", titled);
-    let req = titler.recorded();
-    assert_eq!(req.len(), 1);
-    assert_eq!(req[0].path, "/responses");
-    assert!(req[0].body.contains("title-model") && req[0].body.contains("你好呀"));
-    h.run();
-    // 侧栏话题行与顶栏标题同时显示新标题
-    assert_eq!(h.query_all_by_label("问候对话").count(), 2);
-}
-
-/// 在聊天输入框输入并点击发送，等待该对话生成结束。
-fn chat_send(h: &mut Harness<'static, App>, text: &str) {
-    h.get_by_label("聊天输入").focus();
-    h.run();
-    h.get_by_label("聊天输入").type_text(text);
-    h.run();
-    h.get_by_label("发送").click();
-    // 生成中有转圈与流式增量持续重绘，只能逐帧推进
-    h.step();
-    step_until(h, "聊天回复完成", |h| !h.state().is_chatting());
-    h.run();
-}
-
-/// 打开聊天页并进入 default 助手的话题列表。
-fn open_default_assistant(h: &mut Harness<'static, App>) {
-    h.get_by_label("聊天").click();
-    h.run();
-    h.get_by_label("助手").click();
-    h.run();
-    h.get_by_label("default").click();
-    h.run();
-}
-
-// assistant-chat AC-005, AC-006, AC-008, AC-009, AC-011：两轮对话，第二轮请求携带首轮历史
-#[test]
-fn chat_send_multi_turn() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("t.db");
-    let gw = common::MockServer::start(vec![(
-        "/responses",
-        common::Reply::sse(&[
-            ("response.output_text.delta", r#"{"type":"response.output_text.delta","delta":"回"}"#),
-            ("response.output_text.delta", r#"{"type":"response.output_text.delta","delta":"复"}"#),
-            ("response.completed", r#"{"type":"response.completed","response":{}}"#),
-        ]),
-    )]);
-    seed_chat_provider(&db_path, &gw.base, ProviderKind::OpenAI);
-    {
-        let (db, _) = Db::open(&db_path).unwrap();
-        let def = db.list_assistants().unwrap().remove(0);
-        db.update_assistant(&imageclient::db::Assistant { system_prompt: "你是助手".into(), ..def }).unwrap();
-    }
-    let mut h = harness(&db_path);
-    h.run();
-    open_default_assistant(&mut h);
-    // 点击助手后切到话题页签
-    assert!(is_selected(&h, "话题"));
-    h.get_by_label("+ 新建").click();
-    h.run();
-
-    chat_send(&mut h, "第一问");
-    chat_send(&mut h, "第二问");
-
-    let (db, _) = Db::open(&db_path).unwrap();
-    let def = db.list_assistants().unwrap().remove(0);
-    let convs = db.list_conversations(def.id).unwrap();
-    assert_eq!(convs.len(), 1, "新建对话归属 default 助手");
-    let msgs = db.list_chat_messages(convs[0].id).unwrap();
-    let got: Vec<(Role, &str, Status)> = msgs.iter().map(|m| (m.role, m.content.as_str(), m.status)).collect();
+    let mut ui = Ui::with_gateway(cx, &server);
+    ui.click("2048x2048");
+    ui.paste(ComposerScope::Image, "一只猫");
+    ui.click("image-send");
+    ui.wait_sent(ComposerScope::Image, 2);
+    ui.wait_for("解码缩略图", |u| {
+        u.cx.debug_bounds("image-thumbnail").is_some()
+    });
+    let r = &server.recorded()[0];
     assert_eq!(
-        got,
-        vec![
-            (Role::User, "第一问", Status::Success),
-            (Role::Assistant, "回复", Status::Success),
-            (Role::User, "第二问", Status::Success),
-            (Role::Assistant, "回复", Status::Success),
-        ]
+        (r.method.as_str(), r.path.as_str()),
+        ("POST", "/images/generations")
     );
-    // AC-011：首轮后标题不再是默认值（未配置标题供应商时回退为首句）
-    assert_eq!(db.get_conversation(convs[0].id).unwrap().unwrap().title, "第一问");
+    assert!(r.authorization.as_deref() == Some("Bearer local-mock-only"));
+    assert!(r.headers.contains_key("content-type"));
+    assert!(files.recorded()[0].authorization.is_none());
+    let sent: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(sent["model"], "gpt-IMAGE-1");
+    assert_eq!(sent["size"], "2048x2048");
+    let messages = ui.reopen().list_messages(1).unwrap();
+    assert!(!messages[0].request_json.as_deref().unwrap().contains(TOKEN));
+    let path = Path::new(&messages[1].images[0].local_path);
+    assert!(path.starts_with(ui.dir.path()));
+    assert_eq!(std::fs::read(path).unwrap(), tiny_png());
+    ui.icons(&[
+        ("copy-prompt", "复制提示词"),
+        ("retry-prompt", "重试"),
+        ("image-open", "打开图片"),
+        ("copy-image", "复制图片"),
+        ("image-folder", "打开所在目录"),
+        ("image-raw-toggle", "原始结果"),
+    ]);
+    let line = ui.bounds("image-open").top();
+    for key in ["copy-image", "image-folder", "image-raw-toggle"] {
+        assert_eq!(ui.bounds(key).top(), line);
+    }
+    assert!(ui.cx.debug_bounds("copy-response").is_none());
+    ui.click("copy-prompt");
+    assert_eq!(
+        ui.cx.read_from_clipboard().unwrap().text().as_deref(),
+        Some("一只猫")
+    );
+    ui.click("copy-image");
+    ui.wait_for("复制缩略图对应原图", |u| {
+        matches!(
+            u.cx.read_from_clipboard().unwrap().entries[0],
+            gpui::ClipboardEntry::Image(_)
+        )
+    });
+    ui.click("image-raw-toggle");
+    ui.bounds("image-raw");
+    ui.assert_fill("image-raw-toggle", theme::color(theme::ACCENT_BG));
+    ui.icons(&[("copy-response", "复制返回内容")]);
+    ui.click("copy-response");
+    assert_eq!(
+        ui.cx.read_from_clipboard().unwrap().text().as_deref(),
+        messages[1].response_body.as_deref()
+    );
+    ui.click("image-raw-toggle");
+    assert!(ui.cx.debug_bounds("image-raw").is_none());
+    ui.click("image-open");
+    ui.icons(&[
+        ("close-viewer", "关闭"),
+        ("viewer-reset", "复原"),
+        ("viewer-copy", "复制图片"),
+    ]);
+    ui.click("viewer-copy");
+    ui.wait_for("预览复制原图", |u| {
+        matches!(
+            u.cx.read_from_clipboard().unwrap().entries[0],
+            gpui::ClipboardEntry::Image(_)
+        )
+    });
+    let shown = ui.bounds("viewer-image");
+    assert_eq!(shown.size, size(px(2.), px(3.)));
+    let center = ui.bounds("viewer-frame").center();
+    ui.cx.simulate_event(ScrollEvent {
+        position: center,
+        delta: ScrollDelta::Pixels(point(px(0.), px(200.))),
+        ..Default::default()
+    });
+    ui.draw();
+    assert!(
+        ui.view
+            .read_with(&ui.cx, |v, _| v.viewer.as_ref().unwrap().scale > 1.)
+    );
+    ui.click("viewer-reset");
+    assert_eq!(ui.bounds("viewer-image"), shown);
+    assert_eq!(
+        ui.view
+            .read_with(&ui.cx, |v, _| v.viewer.as_ref().unwrap().scale),
+        1.
+    );
+    ui.key("escape");
+    assert!(ui.cx.debug_bounds("viewer-panel").is_none());
+    ui.click("image-thumbnail");
+    ui.click("close-viewer");
+    assert!(ui.cx.debug_bounds("viewer-panel").is_none());
+    ui.click("image-thumbnail");
+    ui.bounds("viewer-panel");
+    ui.cx
+        .simulate_click(point(px(12.), px(12.)), Default::default());
+    ui.draw();
+    assert!(ui.view.read_with(&ui.cx, |v, _| v.viewer.is_none()));
+}
 
-    let chats: Vec<_> = gw.recorded().into_iter().filter(|r| r.path == "/responses").collect();
-    assert_eq!(chats.len(), 2);
-    let second: serde_json::Value = serde_json::from_str(&chats[1].body).unwrap();
-    assert_eq!(second["instructions"], "你是助手");
-    assert_eq!(second["model"], "chat-model");
+// AC-006 / BN-004 / BN-006：两次真实 SSE，严格校验第二次请求的多轮历史。
+#[gpui::test]
+fn responses_history_and_markdown_follow_live_preferences(cx: &mut TestAppContext) {
+    let server = gateway();
+    let mut ui = Ui::new(cx, |db| {
+        provider(
+            db,
+            &server,
+            ProviderKind::OpenAI,
+            &["IMAGE", "vIDeo-2", "text"],
+        );
+        let mut a = db.list_assistants().unwrap().remove(0);
+        a.system_prompt = "用中文".into();
+        db.update_assistant(&a).unwrap();
+    });
+    let image_initial = ui.bounds("image-composer").size.height;
+    ui.chat();
+    let chat_initial = ui.bounds("chat-composer").size.height;
+    assert_eq!(
+        ui.read(|c| c
+            .talk_models()
+            .into_iter()
+            .map(|(_, _, m)| m)
+            .collect::<Vec<_>>()),
+        ["text"]
+    );
+    ui.paste(ComposerScope::Chat, "第一问");
+    ui.key("enter");
+    ui.wait_sent(ComposerScope::Chat, 2);
+    for selector in ["md-h1", "md-paragraph", "md-table", "md-code"] {
+        ui.bounds(selector);
+    }
+    ui.icons(&[
+        ("chat-copy-message", "复制消息"),
+        ("chat-copy-reply", "复制回复"),
+        ("md-copy-code", "复制代码"),
+    ]);
+    for (selector, expected) in [
+        ("chat-copy-message", "第一问"),
+        ("chat-copy-reply", MARKDOWN),
+    ] {
+        ui.click(selector);
+        assert_eq!(
+            ui.cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some(expected)
+        );
+    }
+    ui.click("md-copy-code");
+    assert_eq!(
+        ui.cx.read_from_clipboard().unwrap().text().as_deref(),
+        Some("fn main() {}")
+    );
+    let paragraph = ui.bounds("md-paragraph").size.height;
+    ui.click("nav-settings");
+    ui.click("settings-preferences");
+    ui.click("font-slider");
+    ui.key("end");
+    ui.wait_for("枚举中文字体", |u| {
+        u.read(|c| c.font_families.is_some())
+    });
+    let family = ui.read(|c| {
+        c.font_families
+            .as_ref()
+            .unwrap()
+            .iter()
+            .max_by_key(|s| s.len())
+            .unwrap()
+            .clone()
+    });
+    ui.click("font-picker");
+    ui.edit("font-filter", &family);
+    ui.click("font-option");
+    let saved = ui.reopen().load_settings().unwrap();
+    assert_eq!(saved.ui_font.as_ref(), Some(&family));
+    assert_eq!(saved.ui_font_size, 18);
+    let resolved = ui.cx.update(|_, cx| {
+        assert_eq!(cx.theme().mode, ThemeMode::Light);
+        assert_eq!(cx.theme().background, theme::color(0xffffff));
+        if cx.text_system().all_font_names().contains(&family) {
+            assert_eq!(cx.theme().font_family.as_ref(), family.as_str());
+        }
+        cx.theme().font_family.clone()
+    });
+    ui.click("nav-image");
+    assert!(ui.bounds("image-composer").size.height > image_initial);
+    ui.click("nav-chat");
+    assert!(ui.bounds("chat-composer").size.height > chat_initial);
+    assert_eq!(
+        ui.cx.update(|_, cx| cx.theme().font_family.clone()),
+        resolved
+    );
+    let enlarged = ui.bounds("md-paragraph").size.height;
+    assert!(enlarged > paragraph && (enlarged - px(18. * 1.6)).abs() <= px(2.));
+    ui.paste(ComposerScope::Chat, "第二问");
+    ui.click("chat-send");
+    ui.wait_sent(ComposerScope::Chat, 4);
+    let db = ui.reopen();
+    let chat = db.list_chat_messages(1).unwrap();
+    assert_eq!(chat.len(), 4);
+    assert_eq!(db.get_conversation(1).unwrap().unwrap().title, "第一问");
+    for pair in chat.as_chunks::<2>().0 {
+        assert_eq!((pair[0].role, pair[1].role), (Role::User, Role::Assistant));
+        assert_eq!(pair[1].content, MARKDOWN);
+        assert!(pair.iter().all(|m| {
+            m.status == Status::Success
+                && !m
+                    .request_json
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(TOKEN)
+        }));
+    }
+    let requests = server.recorded();
+    assert_eq!(requests.len(), 2);
+    let second: Value = serde_json::from_str(&requests[1].body).unwrap();
+    assert_eq!(second["stream"], true);
+    assert_eq!(second["instructions"], "用中文");
+    assert_eq!(second["model"], "text");
     assert_eq!(
         second["input"],
-        serde_json::json!([
+        json!([
             {"role":"user","content":[{"type":"input_text","text":"第一问"}]},
-            {"role":"assistant","content":[{"type":"output_text","text":"回复"}]},
+            {"role":"assistant","content":[{"type":"output_text","text":MARKDOWN}]},
             {"role":"user","content":[{"type":"input_text","text":"第二问"}]}
         ])
     );
-    // BN-004：保存的请求体不含 Key
-    assert!(msgs.iter().all(|m| !m.request_json.clone().unwrap_or_default().contains("SECRET")));
 }
 
-// assistant-chat AC-010：回复按 Markdown 渲染
-#[test]
-fn chat_reply_renders_markdown() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("t.db");
-    let gw = common::MockServer::start(vec![(
+#[gpui::test]
+fn anthropic_stream_and_separate_title_provider(cx: &mut TestAppContext) {
+    let chat = MockServer::start(vec![(
         "/messages",
-        common::Reply::sse(&[
-            ("content_block_delta", r##"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"# 大标题\n\n- 条目一\n"}}"##),
-            ("message_stop", r#"{"type":"message_stop"}"#),
+        Reply::sse(&[
+            (
+                "content_block_delta",
+                r##"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"# 回复\n\n- 条目"}}"##,
+            ),
+            ("message_stop", r##"{"type":"message_stop"}"##),
         ]),
     )]);
-    seed_chat_provider(&db_path, &gw.base, ProviderKind::Anthropic);
-    let mut h = harness(&db_path);
-    h.run();
-    open_default_assistant(&mut h);
-    chat_send(&mut h, "给我标题");
-    h.get_by_label("大标题");
-    h.get_by_label("条目一");
-    assert!(h.query_by_label_contains("# 大标题").is_none(), "Markdown 标记不应原样显示");
-}
-
-/// 预置一轮已完成的聊天（用户消息 + 成功的助手回复）；打开 default 助手即显示该对话。
-fn seed_chat_reply(db_path: &Path, user: &str, reply: &str) {
-    let (db, _) = Db::open(db_path).unwrap();
-    let pid = db.add_provider("网关", "http://127.0.0.1:9", "sk-test", ProviderKind::OpenAI).unwrap();
-    db.set_provider_models(pid, &["chat-model".to_string()]).unwrap();
-    let def = db.list_assistants().unwrap().remove(0);
-    let conv = db.create_conversation(def.id).unwrap();
-    db.add_chat_user(conv.id, user, pid, "chat-model", "{}").unwrap();
-    let reply_id = db.add_chat_pending(conv.id).unwrap();
-    db.finish_chat(reply_id, Status::Success, reply, Some(200), None).unwrap();
-}
-
-// assistant-chat AC-016 / BN-011：回复正文与用户气泡同字体、同字号、同字距（同一段文字排版宽度相同），
-// 单行段落行高为正文字号的 1.6 倍
-#[test]
-fn chat_reply_body_matches_ui_font_size() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("t.db");
-    let text = "排版测试：中文与 English 混排";
-    seed_chat_reply(&db_path, text, text);
-    let mut h = harness(&db_path);
-    h.run();
-    open_default_assistant(&mut h);
-    let mut rects: Vec<egui::Rect> = h.query_all_by_label(text).map(|n| n.rect()).collect();
-    assert_eq!(rects.len(), 2, "用户气泡与回复各一处");
-    rects.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
-    let (user, reply) = (rects[0], rects[1]);
-    assert!(
-        (reply.width() - user.width()).abs() <= 0.5,
-        "回复宽 {} 应与用户气泡宽 {} 相同",
-        reply.width(),
-        user.width()
+    let titles = MockServer::start(vec![(
+        "/responses",
+        Reply::json(200, r#"{"output_text":"问候对话"}"#),
+    )]);
+    let mut ui = Ui::new(cx, |db| {
+        provider(
+            db,
+            &chat,
+            ProviderKind::Anthropic,
+            &["claude", "image", "ViDeO"],
+        );
+        let title = provider(db, &titles, ProviderKind::OpenAI, &["title-model"]);
+        let mut s = db.load_settings().unwrap();
+        s.title_provider_id = Some(title);
+        s.title_model_id = "title-model".into();
+        db.save_settings(&s).unwrap();
+    });
+    assert_eq!(
+        ui.read(|c| c
+            .available_models()
+            .into_iter()
+            .map(|(_, _, m)| m)
+            .collect::<Vec<_>>()),
+        ["title-model"]
     );
-    assert_eq!(reply.height(), (body_size(&h) * 1.6).round(), "单行段落行高");
+    ui.chat();
+    ui.paste(ComposerScope::Chat, "你好呀");
+    ui.click("chat-send");
+    ui.wait_sent(ComposerScope::Chat, 2);
+    ui.bounds("md-h1");
+    ui.bounds("md-list");
+    ui.wait_for("自动标题", |u| {
+        u.read(|c| c.conversations[0].title == "问候对话")
+    });
+    assert_eq!(
+        ui.reopen().get_conversation(1).unwrap().unwrap().title,
+        "问候对话"
+    );
+    assert!(chat.recorded()[0].headers["x-api-key"] == TOKEN);
+    let req = titles.recorded();
+    assert_eq!(req.len(), 1);
+    assert!(req[0].body.contains("title-model") && req[0].body.contains("你好呀"));
 }
 
-// assistant-chat AC-016 / BN-010：可用宽度足够时表格单元格不折行（曾因列宽取表头宽度而中文逐字折行）
-#[test]
-fn chat_reply_table_cells_do_not_wrap() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("t.db");
-    seed_chat_reply(&db_path, "表格", "单行段落\n\n| 特性 | 说明 |\n|---|---|\n| 所有权 | 每个值唯一所有者 |\n");
-    let mut h = harness(&db_path);
-    h.run();
-    open_default_assistant(&mut h);
-    let line = h.get_by_label("单行段落").rect().height();
-    for cell in ["特性", "说明", "所有权", "每个值唯一所有者"] {
-        let r = h.get_by_label(cell).rect();
-        assert!(r.height() <= line + 0.5, "单元格「{cell}」折行：高 {}，单行 {line}", r.height());
+// AC-006 / BN-004：保存匹配结果，取消第二次修改；助手独立分组与保护。
+#[gpui::test]
+fn settings_provider_model_filter_assistant(cx: &mut TestAppContext) {
+    let server = MockServer::start(vec![(
+        "/models",
+        Reply::json(
+            200,
+            r#"{"data":[{"id":"gpt-4o"},{"id":"gpt-4o-mini"},{"id":"gpt-image-1"},{"id":"Sora-Video-2"},{"id":"o3"}]}"#,
+        ),
+    )]);
+    let mut ui = Ui::new(cx, |_| {});
+    ui.click("nav-settings");
+    ui.click("settings-providers");
+    ui.assert_fill("add-provider", theme::color(theme::ACCENT));
+    ui.click("add-provider");
+    ui.assert_fill("submit-provider", theme::color(theme::ACCENT));
+    ui.edit("new-name", "  ");
+    ui.click("submit-provider");
+    assert!(ui.reopen().list_providers().unwrap().is_empty());
+    ui.edit("new-name", "Test Gateway");
+    ui.edit("new-url", &server.base);
+    ui.edit("new-key", TOKEN);
+    ui.click("submit-provider");
+    let p = ui.reopen().list_providers().unwrap().remove(0);
+    assert_eq!(p.kind, ProviderKind::OpenAI);
+    assert_eq!(p.base_url, server.base);
+    assert!(p.api_key == TOKEN);
+    let id = p.id;
+    ui.click("choose-models");
+    ui.wait_for("模型列表", |u| {
+        u.cx.debug_bounds("model-first").is_some()
+    });
+    ui.cx.simulate_input(" GPT 4O ");
+    ui.draw();
+    ui.click("select-matching");
+    ui.read(|c| assert_eq!(c.fetch_selection[&id].len(), 2));
+    ui.click("clear-matching");
+    assert!(ui.read(|c| c.fetch_selection[&id].is_empty()));
+    ui.click("select-matching");
+    ui.assert_fill("save-models", theme::color(theme::ACCENT));
+    ui.click("save-models");
+    let selected = ui.reopen().provider_models(id).unwrap();
+    assert_eq!(selected, ["gpt-4o", "gpt-4o-mini"]);
+    ui.click("choose-models");
+    ui.wait_for("重新拉取模型", |u| {
+        u.cx.debug_bounds("model-first").is_some()
+    });
+    ui.click("select-matching");
+    ui.click("cancel-settings");
+    assert_eq!(ui.reopen().provider_models(id).unwrap(), selected);
+    assert_eq!(server.recorded().len(), 2);
+    ui.icons(&[("show-key", "显示密钥"), ("remove-model-0", "移除模型")]);
+    ui.click("show-key");
+    assert!(ui.read(|c| c.show_key));
+    ui.icons(&[("show-key", "隐藏密钥")]);
+    ui.click("provider-enabled");
+    assert!(!ui.reopen().list_providers().unwrap()[0].enabled);
+    ui.click("provider-enabled");
+    assert!(ui.reopen().list_providers().unwrap()[0].enabled);
+    ui.click("remove-model-0");
+    assert_eq!(ui.reopen().provider_models(id).unwrap(), ["gpt-4o-mini"]);
+    ui.click("delete-provider");
+    ui.click("modal-cancel");
+    assert_eq!(ui.reopen().list_providers().unwrap().len(), 1);
+    ui.click("delete-provider");
+    ui.click("confirm-delete");
+    assert!(ui.reopen().list_providers().unwrap().is_empty());
+    ui.click("settings-assistants");
+    assert!(!ui.read(|c| c.show_key));
+    assert_eq!(ui.read(|c| c.settings_assistant), Some(1));
+    ui.assert_fill("add-assistant", theme::color(theme::ACCENT));
+    ui.click("default-assistant");
+    assert!(ui.cx.debug_bounds("delete-assistant").is_none());
+    assert!(ui.reopen().delete_assistant(1).is_err());
+    ui.click("add-assistant");
+    ui.edit("assistant-name", "Translator");
+    let assistant = ui.reopen().list_assistants().unwrap().pop().unwrap();
+    assert_eq!(assistant.name, "Translator");
+    let groups = ui.reopen().list_conversation_groups(assistant.id).unwrap();
+    assert_eq!(groups.len(), 1);
+    assert!(groups[0].is_default);
+    ui.assert_fill("delete-assistant", theme::color(theme::ERROR));
+    ui.click("delete-assistant");
+    ui.assert_fill("confirm-delete", theme::color(theme::ERROR));
+    ui.click("confirm-delete");
+    assert_eq!(ui.reopen().list_assistants().unwrap().len(), 1);
+}
+
+#[gpui::test]
+fn model_refresh_keeps_search_and_bulk_selection_in_sync(cx: &mut TestAppContext) {
+    let server = MockServer::start(vec![(
+        "/models",
+        Reply::json(200, r#"{"data":[{"id":"mini"},{"id":"other"}]}"#),
+    )]);
+    let mut ui = Ui::new(cx, |db| {
+        provider(db, &server, ProviderKind::OpenAI, &[]);
+    });
+    ui.click("nav-settings");
+    ui.click("settings-providers");
+    ui.click("choose-models");
+    ui.wait_for("模型列表", |u| {
+        u.cx.debug_bounds("model-first").is_some()
+    });
+    ui.cx.simulate_input("mini");
+    ui.draw();
+    let id = ui.view.update(&mut ui.cx, |v, cx| {
+        let id = v.core.models_dialog.unwrap();
+        v.core
+            .fetch_models(id, imageclient::core::ModelsPurpose::Provider);
+        cx.notify();
+        id
+    });
+    ui.wait_for("刷新模型列表", |u| {
+        u.read(|c| matches!(c.provider_fetch[&id], Fetch::Done(_)))
+    });
+    ui.view.read_with(&ui.cx, |v, cx| {
+        let search = v.settings_state.model_search.as_ref().unwrap().read(cx);
+        assert_eq!(search.value(), "mini");
+        assert_eq!(
+            v.core.model_filter.get(&id).map(String::as_str),
+            Some("mini")
+        );
+    });
+    ui.click("select-matching");
+    ui.read(|c| {
+        assert_eq!(c.fetch_selection[&id].len(), 1);
+        assert!(c.fetch_selection[&id].contains("mini"));
+    });
+}
+
+#[gpui::test]
+fn model_failure_can_be_retried_and_cancelled(cx: &mut TestAppContext) {
+    let server = MockServer::start(vec![(
+        "/models",
+        Reply::json(500, r#"{"error":"fixture"}"#),
+    )]);
+    let mut ui = Ui::new(cx, |db| {
+        provider(db, &server, ProviderKind::OpenAI, &["saved"]);
+    });
+    ui.click("nav-settings");
+    ui.click("settings-providers");
+    ui.click("choose-models");
+    for (n, action) in [(1, "retry-models"), (2, "cancel-settings")] {
+        ui.wait_for("模型拉取失败", |u| {
+            u.cx.debug_bounds("retry-models").is_some()
+        });
+        ui.read(|c| assert!(matches!(&c.provider_fetch[&1],Fetch::Failed(err) if err.contains("500") && !err.contains(TOKEN))));
+        assert_eq!(server.recorded().len(), n);
+        ui.click(action);
     }
-    assert_eq!(h.get_by_label("特性").rect().min.x, h.get_by_label("所有权").rect().min.x, "同列左对齐");
+    assert_eq!(ui.reopen().provider_models(1).unwrap(), ["saved"]);
 }
 
-// assistant-chat BN-007：生成中不可再次发送
-#[test]
-fn chat_send_blocked_while_generating() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("t.db");
-    // 端口 9 不可达，但连接失败前状态已置为生成中；直接检查发送阻断原因
-    seed_chat_provider(&db_path, "http://127.0.0.1:9", ProviderKind::OpenAI);
-    let mut h = harness(&db_path);
-    h.run();
-    open_default_assistant(&mut h);
-    assert_eq!(h.state().chat_send_blocker_for_test(), Some("请输入内容"));
-    h.state_mut().mark_chatting_for_test();
-    h.get_by_label("聊天输入").focus();
-    h.run();
-    h.get_by_label("聊天输入").type_text("x");
-    h.run();
-    assert_eq!(h.state().chat_send_blocker_for_test(), Some("当前对话正在生成中"));
-    assert!(h.get_by_label("发送").accesskit_node().is_disabled());
+#[gpui::test]
+fn missing_font_falls_back_without_overwriting_preferences(cx: &mut TestAppContext) {
+    let family = "imager-missing-font-test";
+    let mut ui = Ui::new(cx, |db| {
+        let mut settings = db.load_settings().unwrap();
+        settings.ui_font = Some(family.to_owned());
+        db.save_settings(&settings).unwrap();
+    });
+    assert!(ui.read(|c| {
+        c.banner
+            .as_deref()
+            .is_some_and(|s| s.contains("字体不可用"))
+    }));
+    assert!(ui.cx.update(|_, cx| cx.theme().font_family != family));
+    ui.click("nav-settings");
+    ui.click("settings-preferences");
+    ui.click("font-increase");
+    assert_eq!(
+        ui.reopen().load_settings().unwrap().ui_font.as_deref(),
+        Some(family)
+    );
 }
 
-// assistant-chat AC-002（UI）：添加供应商时选择 Claude 类型
+// AC-006：无效路径不能再启动事件循环或改动父文件。
 #[test]
-fn provider_kind_selectable() {
+fn startup_failure_reports_database_path_and_exits() {
     let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("t.db");
-    let mut h = harness(&db_path);
-    h.run();
-    h.get_by_label("设置").click();
-    h.run();
-    h.get_by_label("供应商").click();
-    h.run();
-    h.get_by_label("+ 添加供应商").click();
-    h.run();
-    h.get_by_label("名称 *").focus();
-    h.run();
-    h.get_by_label("名称 *").type_text("C");
-    h.run();
-    h.get_by_label("类型").click();
-    h.run();
-    h.get_by_label("Claude").click();
-    h.run();
-    h.get_by_label("添加").click();
-    h.run();
-    let (db, _) = Db::open(&db_path).unwrap();
-    assert_eq!(db.list_providers().unwrap()[0].kind, ProviderKind::Anthropic);
+    let file = dir.path().join("not-a-folder");
+    std::fs::write(&file, b"keep").unwrap();
+    let path = file.join("db");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_imageclient"))
+        .env("IMAGECLIENT_DB", &path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("无法打开数据库") && stderr.contains(&*path.to_string_lossy()));
+    assert_eq!(std::fs::read(file).unwrap(), b"keep");
 }
 
-// assistant-chat AC-004（UI）, BN-001：设置中添加助手；default 无删除按钮
-#[test]
-fn settings_add_assistant() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("t.db");
-    let mut h = harness(&db_path);
-    h.run();
-    h.get_by_label("设置").click();
-    h.run();
-    h.get_by_label("助手").click();
-    h.run();
-    h.get_by_label("default").click();
-    h.run();
-    assert!(h.query_by_label("删除助手").is_none(), "default 不可删除");
-    h.get_by_label("+ 添加助手").click();
-    h.run();
-    let (db, _) = Db::open(&db_path).unwrap();
-    let list = db.list_assistants().unwrap();
-    assert_eq!(list.len(), 2);
-    assert!(h.query_by_label("删除助手").is_some(), "新助手可删除");
+// gpui-migration-and-groups AC-006：首帧、悬停与字体更新之后仍使用产品色。
+#[gpui::test]
+fn primary_controls_paint_the_product_palette(cx: &mut TestAppContext) {
+    let server = gateway();
+    let mut ui = Ui::with_gateway(cx, &server);
+    for (scope, send) in [
+        (ComposerScope::Image, "image-send"),
+        (ComposerScope::Chat, "chat-send"),
+    ] {
+        if scope == ComposerScope::Chat {
+            ui.click("nav-settings");
+            ui.click("settings-preferences");
+            ui.click("font-increase");
+            ui.chat();
+        }
+        ui.assert_fill(send, theme::color(theme::ACCENT).opacity(0.15));
+        ui.paste(scope, "仅检查按钮");
+        ui.assert_fill(send, theme::color(theme::ACCENT));
+        let p = ui.bounds(send).center();
+        ui.cx.simulate_mouse_move(p, None, Default::default());
+        ui.draw();
+        ui.assert_fill(send, theme::color(theme::ACCENT_HOVER));
+    }
+    assert!(server.recorded().is_empty());
+}
+
+#[gpui::test]
+fn toolbars_and_dialogs_fit_at_large_type(cx: &mut TestAppContext) {
+    let server = MockServer::start(vec![(
+        "/models",
+        Reply::json(200, r#"{"data":[{"id":"text"}]}"#),
+    )]);
+    let mut ui = Ui::with_gateway(cx, &server);
+    ui.cx.simulate_resize(size(px(900.), px(600.)));
+    ui.click("nav-settings");
+    ui.click("settings-preferences");
+    ui.click("font-slider");
+    ui.key("end");
+    ui.click("nav-image");
+    let bar = ui.bounds("image-options");
+    assert!((px(48.)..=px(52.)).contains(&bar.size.height));
+    let model = ui.bounds("image-model");
+    for key in [
+        "1024x1024",
+        "2048x2048",
+        "4096x4096",
+        "custom-width",
+        "custom-height",
+    ] {
+        let b = ui.bounds(key);
+        assert!(
+            (b.center().y - model.center().y).abs() <= px(2.),
+            "{key} {b:?} / {model:?}"
+        );
+        assert!(b.left() >= model.right());
+        if key.starts_with("custom") {
+            assert_eq!(b.size.height, model.size.height);
+        }
+    }
+    ui.icons(&[("new-entry", "新建话题"), ("new-group", "新建分组")]);
+    ui.click("new-group");
+    ui.cx.simulate_input("设计");
+    ui.draw();
+    ui.assert_fill("modal-save", theme::color(theme::ACCENT));
+    ui.key("escape");
+    ui.chat();
+    assert_eq!(ui.bounds("chat-options").size.height, bar.size.height);
+    ui.icons(&[("new-entry", "新建对话"), ("new-group", "新建分组")]);
+    ui.click("nav-settings");
+    ui.click("settings-title");
+    ui.click("title-provider");
+    ui.key("up enter");
+    ui.wait_for("拉取标题模型", |u| {
+        u.read(|c| matches!(c.title_fetch.get(&1), Some(Fetch::Done(_))))
+    });
+    ui.click("title-model");
+    ui.key("down enter");
+    assert!(
+        !ui.reopen()
+            .load_settings()
+            .unwrap()
+            .title_model_id
+            .is_empty()
+    );
+    ui.click("settings-providers");
+    ui.click("add-provider");
+    ui.bounds("submit-provider");
+    ui.click("cancel-settings");
+    ui.click("choose-models");
+    ui.wait_for("最小窗口模型列表", |u| {
+        u.cx.debug_bounds("model-first").is_some()
+    });
+    ui.bounds("save-models");
+    assert!(ui.bounds("settings-dialog").size.height < px(330.));
+    ui.key("escape");
+    ui.click("settings-assistants");
+    ui.bounds("add-assistant");
+}
+
+#[gpui::test]
+fn tree_v4_collapse(cx: &mut TestAppContext) {
+    let mut ui = Ui::new(cx, |db| {
+        let p = db.create_topic_group_under("父分组", None).unwrap();
+        assert_eq!(p, 2);
+        let c = db.create_topic_group_under("子分组", Some(p)).unwrap();
+        assert_eq!(c, 3);
+        let g = db.create_topic_group_under("孙分组", Some(c)).unwrap();
+        assert_eq!(g, 4);
+
+        let cp = db
+            .create_conversation_group_under(1, "聊天父分组", None)
+            .unwrap();
+        assert_eq!(cp, 2);
+        let cc = db
+            .create_conversation_group_under(1, "聊天子分组", Some(cp))
+            .unwrap();
+        assert_eq!(cc, 3);
+        let cg = db
+            .create_conversation_group_under(1, "聊天孙分组", Some(cc))
+            .unwrap();
+        assert_eq!(cg, 4);
+    });
+
+    assert!(
+        ui.cx.debug_bounds("toggle-group-2").is_some(),
+        "toggle-group-2 should be visible"
+    );
+    assert!(
+        ui.cx.debug_bounds("toggle-group-3").is_some(),
+        "toggle-group-3 should be visible"
+    );
+    assert!(
+        ui.cx.debug_bounds("toggle-group-4").is_some(),
+        "toggle-group-4 should be visible"
+    );
+
+    ui.click("toggle-group-2");
+    assert!(
+        ui.cx.debug_bounds("toggle-group-3").is_none(),
+        "child should be hidden after collapse"
+    );
+    assert!(
+        ui.cx.debug_bounds("toggle-group-4").is_none(),
+        "grandchild should be hidden after collapse"
+    );
+
+    ui.click("toggle-group-2");
+    assert!(
+        ui.cx.debug_bounds("toggle-group-3").is_some(),
+        "child should be restored"
+    );
+    assert!(
+        ui.cx.debug_bounds("toggle-group-4").is_some(),
+        "grandchild should be restored"
+    );
+
+    ui.chat();
+    assert!(
+        ui.cx.debug_bounds("toggle-group-2").is_some(),
+        "chat toggle-group-2 should be visible"
+    );
+    assert!(
+        ui.cx.debug_bounds("toggle-group-3").is_some(),
+        "chat toggle-group-3 should be visible"
+    );
+    assert!(
+        ui.cx.debug_bounds("toggle-group-4").is_some(),
+        "chat toggle-group-4 should be visible"
+    );
+
+    ui.click("toggle-group-2");
+    assert!(
+        ui.cx.debug_bounds("toggle-group-3").is_none(),
+        "chat child should be hidden after collapse"
+    );
+    assert!(
+        ui.cx.debug_bounds("toggle-group-4").is_none(),
+        "chat grandchild should be hidden after collapse"
+    );
+
+    ui.click("toggle-group-2");
+    assert!(
+        ui.cx.debug_bounds("toggle-group-3").is_some(),
+        "chat child should be restored"
+    );
+    assert!(
+        ui.cx.debug_bounds("toggle-group-4").is_some(),
+        "chat grandchild should be restored"
+    );
+}
+
+// gpui-migration-and-groups AC-008/009、BN-007/008：从独立连接读取父子关系和成员，
+// 不以当前帧可见的行推断折叠分支是否已保存。
+fn tree_rows(db: &Db, scope: GroupScope) -> Vec<(i64, Option<i64>, String, bool)> {
+    match scope {
+        GroupScope::Image => db
+            .list_topic_groups()
+            .unwrap()
+            .into_iter()
+            .map(|g| (g.id, g.parent_id, g.name, g.collapsed))
+            .collect(),
+        GroupScope::Chat => db
+            .list_conversation_groups(1)
+            .unwrap()
+            .into_iter()
+            .map(|g| (g.id, g.parent_id, g.name, g.collapsed))
+            .collect(),
+    }
+}
+
+fn entry_group(db: &Db, scope: GroupScope, id: i64) -> i64 {
+    match scope {
+        GroupScope::Image => db.get_topic(id).unwrap().unwrap().group_id,
+        GroupScope::Chat => db.get_conversation(id).unwrap().unwrap().group_id,
+    }
+}
+
+fn tree_fixture(cx: &mut TestAppContext) -> Ui {
+    let mut ui = Ui::new(cx, |db| {
+        let parent = db.create_topic_group("项目").unwrap();
+        db.create_topic_in_group(Some(parent)).unwrap();
+        let parent = db.create_conversation_group(1, "项目").unwrap();
+        db.create_conversation_in_group(1, Some(parent)).unwrap();
+    });
+    ui.cx.simulate_resize(size(px(900.), px(600.)));
+    ui.draw();
+    ui
+}
+
+#[gpui::test]
+fn tree_v4_create_subgroups_and_block_parent_deletion(cx: &mut TestAppContext) {
+    let mut ui = tree_fixture(cx);
+    for scope in [GroupScope::Image, GroupScope::Chat] {
+        if scope == GroupScope::Chat {
+            ui.chat();
+        }
+        ui.click("toggle-group-2");
+        ui.right_click("toggle-group-2");
+        ui.key("down down down enter");
+        ui.cx.simulate_input("   ");
+        ui.key("enter");
+        assert_eq!(tree_rows(&ui.reopen(), scope).len(), 2);
+        ui.cx.simulate_input("  子组  ");
+        ui.draw();
+        ui.click("modal-save");
+        ui.click("group-menu-3");
+        ui.key("down down down enter");
+        ui.cx.simulate_input("孙组");
+        ui.key("enter");
+        assert!(ui.bounds("toggle-group-3").left() > ui.bounds("toggle-group-2").left());
+        assert!(ui.bounds("toggle-group-4").left() > ui.bounds("toggle-group-3").left());
+        let rows = tree_rows(&ui.reopen(), scope);
+        assert_eq!(
+            &rows[1..],
+            &[
+                (2, None, "项目".into(), false),
+                (3, Some(2), "子组".into(), false),
+                (4, Some(3), "孙组".into(), false),
+            ]
+        );
+
+        ui.click("toggle-group-2");
+        let before = tree_rows(&ui.reopen(), scope);
+        ui.click("group-menu-2");
+        ui.key("up enter");
+        assert!(ui.cx.debug_bounds("confirm-delete").is_none());
+        ui.read(|c| {
+            assert!(c.confirm.is_none());
+            assert_eq!(c.banner.as_deref(), Some("请先移走所有子分组"));
+        });
+        assert_eq!(tree_rows(&ui.reopen(), scope), before);
+        assert_eq!(entry_group(&ui.reopen(), scope, 1), 2);
+    }
+}
+
+#[gpui::test]
+fn tree_v4_move_branch_and_entry_then_delete_leaf(cx: &mut TestAppContext) {
+    let mut ui = Ui::new(cx, |db| {
+        let p = db.create_topic_group("项目").unwrap();
+        let c = db.create_topic_group_under("设计", Some(p)).unwrap();
+        db.create_topic_group_under("素材", Some(c)).unwrap();
+        db.create_topic_in_group(Some(p)).unwrap();
+        db.create_topic().unwrap();
+        let p = db.create_conversation_group(1, "项目").unwrap();
+        let c = db
+            .create_conversation_group_under(1, "设计", Some(p))
+            .unwrap();
+        db.create_conversation_group_under(1, "素材", Some(c))
+            .unwrap();
+        db.create_conversation_in_group(1, Some(p)).unwrap();
+        db.create_conversation(1).unwrap();
+        let other = db.add_assistant("其他助手", "").unwrap();
+        db.create_conversation_group(other, "另一棵树").unwrap();
+    });
+    for (scope, editor) in [
+        (GroupScope::Image, ComposerScope::Image),
+        (GroupScope::Chat, ComposerScope::Chat),
+    ] {
+        if scope == GroupScope::Chat {
+            ui.chat();
+        }
+        ui.click("select-entry-2");
+        ui.paste(editor, "移动前的草稿");
+        ui.click("toggle-group-3");
+        ui.click("toggle-group-2");
+        ui.click("entry-menu-2");
+        ui.key("up up enter");
+        assert!(ui.cx.debug_bounds("move-destination-root").is_none());
+        assert!(ui.bounds("move-to-4").left() > ui.bounds("move-to-3").left());
+        ui.click("move-to-4");
+        ui.bounds("select-entry-2");
+        assert_eq!(entry_group(&ui.reopen(), scope, 2), 4);
+        assert!(tree_rows(&ui.reopen(), scope).iter().all(|r| !r.3));
+
+        ui.right_click("toggle-group-3");
+        ui.key("up up enter");
+        ui.bounds("move-to-1");
+        ui.bounds("move-to-2");
+        for excluded in ["move-to-3", "move-to-4", "move-to-5", "move-to-6"] {
+            assert!(
+                ui.cx.debug_bounds(excluded).is_none(),
+                "非法目标 {excluded}"
+            );
+        }
+        ui.click("move-destination-root");
+        let rows = tree_rows(&ui.reopen(), scope);
+        assert_eq!(rows[2].1, None);
+        assert_eq!(rows[3].1, Some(3));
+        assert_eq!(
+            ui.bounds("toggle-group-3").left(),
+            ui.bounds("toggle-group-2").left()
+        );
+
+        // 从顶层移入已折叠的 default；取消不写入，提交才展开接收路径。
+        ui.click("toggle-group-1");
+        let before = tree_rows(&ui.reopen(), scope);
+        ui.click("group-menu-3");
+        ui.key("up up enter");
+        ui.click("modal-cancel");
+        assert_eq!(tree_rows(&ui.reopen(), scope), before);
+        ui.click("group-menu-3");
+        ui.key("up up enter");
+        ui.click("move-to-1");
+        let rows = tree_rows(&ui.reopen(), scope);
+        assert!(!rows[0].3);
+        assert_eq!(rows[2].1, Some(1));
+        assert_eq!(rows[3].1, Some(3));
+        ui.bounds("select-entry-2");
+        ui.click("group-menu-2");
+        ui.key("up enter");
+        assert_eq!(entry_group(&ui.reopen(), scope, 1), 2);
+        ui.click("confirm-delete");
+        let db = ui.reopen();
+        assert_eq!(entry_group(&db, scope, 1), 1);
+        assert_eq!(entry_group(&db, scope, 2), 4);
+        assert!(ui.cx.debug_bounds("toggle-group-2").is_none());
+        assert_eq!(ui.draft(editor), "移动前的草稿");
+        assert_eq!(
+            ui.read(|c| match scope {
+                GroupScope::Image => c.current_topic,
+                GroupScope::Chat => c.current_conversation,
+            }),
+            Some(2)
+        );
+    }
+}
+
+#[gpui::test]
+fn tree_v4_recheck_children_when_confirming_delete(cx: &mut TestAppContext) {
+    let mut ui = tree_fixture(cx);
+    for scope in [GroupScope::Image, GroupScope::Chat] {
+        if scope == GroupScope::Chat {
+            ui.chat();
+        }
+        ui.right_click("toggle-group-2");
+        ui.key("up enter");
+        ui.bounds("confirm-delete");
+        let peer = ui.reopen();
+        match scope {
+            GroupScope::Image => peer.create_topic_group_under("并发新建", Some(2)).unwrap(),
+            GroupScope::Chat => peer
+                .create_conversation_group_under(1, "并发新建", Some(2))
+                .unwrap(),
+        };
+        let before = tree_rows(&peer, scope);
+        ui.click("confirm-delete");
+        ui.bounds("toggle-group-3");
+        ui.read(|c| {
+            assert!(c.confirm.is_none());
+            assert_eq!(c.banner.as_deref(), Some("请先移走所有子分组"));
+        });
+        assert_eq!(tree_rows(&peer, scope), before);
+        assert_eq!(entry_group(&peer, scope, 1), 2);
+    }
+}
+
+#[gpui::test]
+fn tree_v4_deep_destination_stays_clickable_in_small_window(cx: &mut TestAppContext) {
+    let mut ui = Ui::new(cx, |db| {
+        db.create_topic().unwrap();
+        let mut parent = None;
+        for n in 1..=32 {
+            parent = Some(
+                db.create_topic_group_under(&format!("第{n}层-{}", "长名称".repeat(20)), parent)
+                    .unwrap(),
+            );
+        }
+        db.set_topic_group_collapsed(2, true).unwrap();
+    });
+    ui.cx.simulate_resize(size(px(900.), px(600.)));
+    ui.draw();
+    ui.click("entry-menu-1");
+    ui.key("up up enter");
+    let first = ui.bounds("move-to-2");
+    ui.cx.simulate_event(ScrollEvent {
+        position: first.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-3000.))),
+        ..Default::default()
+    });
+    ui.draw();
+    let last = ui.bounds("move-to-33");
+    assert!(last.left() > first.left() && last.right() <= first.right() + px(2.));
+    ui.click("move-to-33");
+    assert_eq!(entry_group(&ui.reopen(), GroupScope::Image, 1), 33);
 }

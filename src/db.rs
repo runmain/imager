@@ -1,8 +1,10 @@
 //! SQLite 持久化：供应商、模型、偏好、生图话题 / 消息 / 图片记录、聊天助手 / 对话 / 消息。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, ErrorCode, OptionalExtension};
 
 use crate::title::TitleSource;
 
@@ -38,7 +40,11 @@ impl ProviderKind {
     }
 
     pub fn parse(s: &str) -> ProviderKind {
-        if s == "anthropic" { ProviderKind::Anthropic } else { ProviderKind::OpenAI }
+        if s == "anthropic" {
+            ProviderKind::Anthropic
+        } else {
+            ProviderKind::OpenAI
+        }
     }
 
     /// 界面显示名。
@@ -69,10 +75,32 @@ pub struct Assistant {
     pub is_default: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopicGroup {
+    pub id: i64,
+    pub name: String,
+    pub is_default: bool,
+    pub sort: i64,
+    pub collapsed: bool,
+    pub parent_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationGroup {
+    pub id: i64,
+    pub assistant_id: i64,
+    pub name: String,
+    pub is_default: bool,
+    pub sort: i64,
+    pub collapsed: bool,
+    pub parent_id: Option<i64>,
+}
+
 /// 聊天对话，归属某个助手。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conversation {
     pub id: i64,
+    pub group_id: i64,
     pub assistant_id: i64,
     pub title: String,
     pub title_source: TitleSource,
@@ -112,6 +140,7 @@ pub struct Settings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Topic {
     pub id: i64,
+    pub group_id: i64,
     pub title: String,
     pub title_source: TitleSource,
     pub title_error: Option<String>,
@@ -189,7 +218,28 @@ pub struct AssistantResult {
 /// 供应商名称必填，去掉首尾空白。
 fn required_name(name: &str) -> DbResult<&str> {
     let name = name.trim();
-    if name.is_empty() { Err("请填写供应商名称".into()) } else { Ok(name) }
+    if name.is_empty() {
+        Err("请填写供应商名称".into())
+    } else {
+        Ok(name)
+    }
+}
+
+fn required_group_name(name: &str) -> DbResult<&str> {
+    let name = name.trim();
+    if name.is_empty() {
+        Err("请填写分组名称".into())
+    } else {
+        Ok(name)
+    }
+}
+
+fn require_updated(count: usize, missing: &str) -> DbResult<()> {
+    if count == 0 {
+        Err(missing.into())
+    } else {
+        Ok(())
+    }
 }
 
 pub struct Db {
@@ -206,7 +256,7 @@ fn now() -> String {
     chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 4;
 const DEFAULT_ASSISTANT_NAME: &str = "default";
 
 const SCHEMA_V1: &str = r#"
@@ -314,6 +364,58 @@ CREATE TABLE chat_messages (
 CREATE INDEX idx_chat_messages_conversation ON chat_messages(conversation_id, id);
 "#;
 
+/// v3：只追加分组与归属列，保留历史项的时间、排序和所有关联记录。
+const SCHEMA_V3: &str = r#"
+CREATE TABLE topic_groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    sort INTEGER NOT NULL DEFAULT 0,
+    collapsed INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX idx_topic_default ON topic_groups(is_default) WHERE is_default = 1;
+INSERT INTO topic_groups (name, is_default, created_at, updated_at)
+VALUES ('default', 1, datetime('now','localtime'), datetime('now','localtime'));
+ALTER TABLE topics ADD COLUMN group_id INTEGER REFERENCES topic_groups(id) ON DELETE SET NULL;
+UPDATE topics SET group_id = (SELECT id FROM topic_groups WHERE is_default = 1);
+CREATE INDEX idx_topics_group ON topics(group_id, updated_at);
+
+CREATE TABLE conversation_groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    assistant_id INTEGER NOT NULL REFERENCES assistants(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    sort INTEGER NOT NULL DEFAULT 0,
+    collapsed INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX idx_conversation_default ON conversation_groups(assistant_id) WHERE is_default = 1;
+INSERT INTO conversation_groups (assistant_id, name, is_default, created_at, updated_at)
+SELECT id, 'default', 1, datetime('now','localtime'), datetime('now','localtime') FROM assistants;
+ALTER TABLE conversations ADD COLUMN group_id INTEGER REFERENCES conversation_groups(id) ON DELETE SET NULL;
+UPDATE conversations SET group_id = (
+    SELECT id FROM conversation_groups WHERE assistant_id = conversations.assistant_id AND is_default = 1
+);
+CREATE INDEX idx_conversations_group ON conversations(assistant_id, group_id, updated_at);
+"#;
+
+// NO ACTION 在语句结束时检查，允许删除助手时由同一条语句清理完整的私有树。
+const SCHEMA_V4: &str = r#"
+ALTER TABLE topic_groups ADD COLUMN parent_id INTEGER REFERENCES topic_groups(id) ON DELETE NO ACTION;
+CREATE INDEX idx_topic_groups_parent ON topic_groups(parent_id);
+ALTER TABLE conversation_groups ADD COLUMN parent_id INTEGER REFERENCES conversation_groups(id) ON DELETE NO ACTION;
+CREATE INDEX idx_conversation_groups_parent ON conversation_groups(parent_id);
+"#;
+
+#[derive(Clone, Copy)]
+enum GroupTree {
+    Image,
+    Chat(i64),
+}
+
 fn role_str(r: Role) -> &'static str {
     match r {
         Role::User => "user",
@@ -322,7 +424,11 @@ fn role_str(r: Role) -> &'static str {
 }
 
 fn parse_role(s: &str) -> Role {
-    if s == "user" { Role::User } else { Role::Assistant }
+    if s == "user" {
+        Role::User
+    } else {
+        Role::Assistant
+    }
 }
 
 fn status_str(s: Status) -> &'static str {
@@ -357,6 +463,7 @@ fn restrict_permissions(_path: &Path) -> DbResult<()> {
 
 fn try_open(path: &Path) -> Result<Connection, rusqlite::Error> {
     let conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
     conn.pragma_update(None, "foreign_keys", true)?;
     // 损坏或非 SQLite 文件在第一次真正读取时报错
     let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
@@ -366,25 +473,30 @@ fn try_open(path: &Path) -> Result<Connection, rusqlite::Error> {
             Some(check),
         ));
     }
-    migrate(&conn)?;
     Ok(conn)
 }
 
 fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let tx = conn.unchecked_transaction()?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 1 {
-        conn.execute_batch(&format!("BEGIN; {SCHEMA_V1} PRAGMA user_version = 1; COMMIT;"))?;
+        tx.execute_batch(SCHEMA_V1)?;
     }
     if version < 2 {
-        let ts = now();
-        conn.execute_batch(&format!(
-            "BEGIN; {SCHEMA_V2}
-             INSERT INTO assistants (name, system_prompt, is_default, sort, created_at, updated_at)
-             VALUES ('{DEFAULT_ASSISTANT_NAME}', '', 1, 0, '{ts}', '{ts}');
-             PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-        ))?;
+        tx.execute_batch(SCHEMA_V2)?;
+        tx.execute(
+            "INSERT INTO assistants (name, is_default, created_at, updated_at) VALUES (?1, 1, ?2, ?2)",
+            (DEFAULT_ASSISTANT_NAME, now()),
+        )?;
     }
-    Ok(())
+    if version < 3 {
+        tx.execute_batch(SCHEMA_V3)?;
+    }
+    if version < 4 {
+        tx.execute_batch(SCHEMA_V4)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    tx.commit()
 }
 
 impl Db {
@@ -397,23 +509,40 @@ impl Db {
         let existed = path.exists();
         let (conn, backup) = match try_open(path) {
             Ok(conn) => (conn, None),
-            Err(err) if existed => {
+            Err(err)
+                if existed
+                    && matches!(
+                        err.sqlite_error_code(),
+                        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+                    ) =>
+            {
                 let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
                 let mut name = path.as_os_str().to_owned();
                 name.push(format!(".bak.{stamp}"));
                 let backup = PathBuf::from(name);
                 std::fs::rename(path, &backup).map_err(|re| {
-                    format!("数据库无法打开（{err}），且备份失败 {}：{re}", backup.display())
+                    format!(
+                        "数据库无法打开（{err}），且备份失败 {}：{re}",
+                        backup.display()
+                    )
                 })?;
                 (try_open(path).map_err(e)?, Some(backup))
             }
             Err(err) => return Err(e(err)),
         };
+        // 迁移失败不是文件损坏。回滚后原样保留旧库并报告错误，不能走备份重建分支。
+        migrate(&conn).map_err(e)?;
         restrict_permissions(path)?;
         Ok((Db { conn }, backup))
     }
 
-    pub fn add_provider(&self, name: &str, base_url: &str, api_key: &str, kind: ProviderKind) -> DbResult<i64> {
+    pub fn add_provider(
+        &self,
+        name: &str,
+        base_url: &str,
+        api_key: &str,
+        kind: ProviderKind,
+    ) -> DbResult<i64> {
         let name = required_name(name)?;
         let ts = now();
         self.conn
@@ -441,9 +570,14 @@ impl Db {
     /// 删除供应商及其模型；若被标题设置引用则清空该设置。
     pub fn delete_provider(&self, id: i64) -> DbResult<()> {
         let tx = self.conn.unchecked_transaction().map_err(e)?;
-        tx.execute("DELETE FROM providers WHERE id = ?1", [id]).map_err(e)?;
+        tx.execute("DELETE FROM providers WHERE id = ?1", [id])
+            .map_err(e)?;
         let referenced: Option<String> = tx
-            .query_row("SELECT value FROM preferences WHERE key = ?1", [PREF_TITLE_PROVIDER], |r| r.get(0))
+            .query_row(
+                "SELECT value FROM preferences WHERE key = ?1",
+                [PREF_TITLE_PROVIDER],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(e)?;
         if referenced.as_deref() == Some(id.to_string().as_str()) {
@@ -479,7 +613,11 @@ impl Db {
     /// 用 `models` 整体替换该供应商的保留模型。
     pub fn set_provider_models(&self, provider_id: i64, models: &[String]) -> DbResult<()> {
         let tx = self.conn.unchecked_transaction().map_err(e)?;
-        tx.execute("DELETE FROM provider_models WHERE provider_id = ?1", [provider_id]).map_err(e)?;
+        tx.execute(
+            "DELETE FROM provider_models WHERE provider_id = ?1",
+            [provider_id],
+        )
+        .map_err(e)?;
         let ts = now();
         for m in models {
             tx.execute(
@@ -496,12 +634,17 @@ impl Db {
             .conn
             .prepare("SELECT model_id FROM provider_models WHERE provider_id = ?1 ORDER BY id")
             .map_err(e)?;
-        stmt.query_map([provider_id], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)
+        stmt.query_map([provider_id], |r| r.get(0))
+            .map_err(e)?
+            .collect::<Result<_, _>>()
+            .map_err(e)
     }
 
     fn get_pref(&self, key: &str) -> DbResult<Option<String>> {
         self.conn
-            .query_row("SELECT value FROM preferences WHERE key = ?1", [key], |r| r.get(0))
+            .query_row("SELECT value FROM preferences WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
             .optional()
             .map_err(e)
     }
@@ -513,7 +656,9 @@ impl Db {
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (key, v),
             ),
-            None => self.conn.execute("DELETE FROM preferences WHERE key = ?1", [key]),
+            None => self
+                .conn
+                .execute("DELETE FROM preferences WHERE key = ?1", [key]),
         }
         .map_err(e)?;
         Ok(())
@@ -521,8 +666,12 @@ impl Db {
 
     pub fn load_settings(&self) -> DbResult<Settings> {
         Ok(Settings {
-            image_dir: self.get_pref(PREF_IMAGE_DIR)?.unwrap_or_else(|| DEFAULT_IMAGE_DIR.into()),
-            title_provider_id: self.get_pref(PREF_TITLE_PROVIDER)?.and_then(|v| v.parse().ok()),
+            image_dir: self
+                .get_pref(PREF_IMAGE_DIR)?
+                .unwrap_or_else(|| DEFAULT_IMAGE_DIR.into()),
+            title_provider_id: self
+                .get_pref(PREF_TITLE_PROVIDER)?
+                .and_then(|v| v.parse().ok()),
             title_model_id: self.get_pref(PREF_TITLE_MODEL)?.unwrap_or_default(),
             title_prompt: self
                 .get_pref(PREF_TITLE_PROMPT)?
@@ -538,27 +687,267 @@ impl Db {
     pub fn save_settings(&self, s: &Settings) -> DbResult<()> {
         let tx = self.conn.unchecked_transaction().map_err(e)?;
         self.set_pref(PREF_IMAGE_DIR, Some(&s.image_dir))?;
-        self.set_pref(PREF_TITLE_PROVIDER, s.title_provider_id.map(|v| v.to_string()).as_deref())?;
+        self.set_pref(
+            PREF_TITLE_PROVIDER,
+            s.title_provider_id.map(|v| v.to_string()).as_deref(),
+        )?;
         self.set_pref(PREF_TITLE_MODEL, Some(&s.title_model_id))?;
         self.set_pref(PREF_TITLE_PROMPT, Some(&s.title_prompt))?;
         self.set_pref(PREF_UI_FONT, s.ui_font.as_deref())?;
-        self.set_pref(PREF_UI_FONT_SIZE, Some(&clamp_font_size(s.ui_font_size).to_string()))?;
+        self.set_pref(
+            PREF_UI_FONT_SIZE,
+            Some(&clamp_font_size(s.ui_font_size).to_string()),
+        )?;
         tx.commit().map_err(e)
     }
 
-    pub fn create_topic(&self) -> DbResult<Topic> {
-        let ts = now();
-        self.conn
-            .execute(
-                "INSERT INTO topics (title, title_source, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
-                (crate::title::DEFAULT_TOPIC_TITLE, TitleSource::Default.as_str(), &ts),
-            )
-            .map_err(e)?;
-        let id = self.conn.last_insert_rowid();
-        self.get_topic(id)?.ok_or_else(|| "新建话题后读取失败".to_string())
+    // 校验从目标到根的整条路径。展开与实际写入共用连接和事务，任一环节失败全部回滚。
+    fn with_group_path<T>(
+        &self,
+        tree: GroupTree,
+        mut target: Option<i64>,
+        moving: Option<i64>,
+        write: impl FnOnce() -> DbResult<T>,
+    ) -> DbResult<T> {
+        let tx = self.conn.unchecked_transaction().map_err(e)?;
+        let mut seen = HashSet::new();
+        let (query, owner) = match tree {
+            GroupTree::Image => (
+                "SELECT parent_id, collapsed, NULL FROM topic_groups WHERE id = ?1",
+                None,
+            ),
+            GroupTree::Chat(id) => (
+                "SELECT parent_id, collapsed, assistant_id FROM conversation_groups WHERE id = ?1",
+                Some(id),
+            ),
+        };
+        let mut stmt = tx.prepare_cached(query).map_err(e)?;
+        while let Some(id) = target {
+            if moving == Some(id) || !seen.insert(id) {
+                return Err("不能将分组移动到自身或其子分组".into());
+            }
+            let (parent, collapsed, assistant): (Option<i64>, bool, Option<i64>) = stmt
+                .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()
+                .map_err(e)?
+                .ok_or("目标分组不存在")?;
+            if assistant != owner {
+                return Err("目标分组属于其他助手".into());
+            }
+            if collapsed {
+                match tree {
+                    GroupTree::Image => self.set_topic_group_collapsed(id, false)?,
+                    GroupTree::Chat(_) => self.set_conversation_group_collapsed(id, false)?,
+                }
+            }
+            target = parent;
+        }
+        drop(stmt);
+        let result = write()?;
+        tx.commit().map_err(e)?;
+        Ok(result)
     }
 
-    const TOPIC_COLS: &'static str = "id, title, title_source, title_error, last_provider_id, last_model_id, last_size, created_at, updated_at";
+    fn require_leaf(&self, tree: GroupTree, id: i64) -> DbResult<()> {
+        let query = match tree {
+            GroupTree::Image => "SELECT EXISTS(SELECT 1 FROM topic_groups WHERE parent_id = ?1)",
+            GroupTree::Chat(_) => {
+                "SELECT EXISTS(SELECT 1 FROM conversation_groups WHERE parent_id = ?1)"
+            }
+        };
+        if self
+            .conn
+            .query_row(query, [id], |r| r.get::<_, bool>(0))
+            .map_err(e)?
+        {
+            return Err("请先移走所有子分组".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn in_topic_group<T>(
+        &self,
+        id: i64,
+        write: impl FnOnce() -> DbResult<T>,
+    ) -> DbResult<T> {
+        self.with_group_path(GroupTree::Image, Some(id), None, write)
+    }
+
+    pub(crate) fn in_conversation_group<T>(
+        &self,
+        assistant: i64,
+        id: i64,
+        write: impl FnOnce() -> DbResult<T>,
+    ) -> DbResult<T> {
+        self.with_group_path(GroupTree::Chat(assistant), Some(id), None, write)
+    }
+
+    // ---------- 生图分组 ----------
+
+    pub fn default_topic_group_id(&self) -> DbResult<i64> {
+        self.conn
+            .query_row(
+                "SELECT id FROM topic_groups WHERE is_default = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(e)
+    }
+
+    pub fn list_topic_groups(&self) -> DbResult<Vec<TopicGroup>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, is_default, sort, collapsed, parent_id FROM topic_groups ORDER BY is_default DESC, sort, id",
+        ).map_err(e)?;
+        stmt.query_map([], |r| {
+            Ok(TopicGroup {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                is_default: r.get(2)?,
+                sort: r.get(3)?,
+                collapsed: r.get(4)?,
+                parent_id: r.get(5)?,
+            })
+        })
+        .map_err(e)?
+        .collect::<Result<_, _>>()
+        .map_err(e)
+    }
+
+    pub fn create_topic_group(&self, name: &str) -> DbResult<i64> {
+        self.create_topic_group_under(name, None)
+    }
+
+    pub fn create_topic_group_under(&self, name: &str, parent_id: Option<i64>) -> DbResult<i64> {
+        let name = required_group_name(name)?;
+        self.with_group_path(GroupTree::Image, parent_id, None, || {
+            self.conn
+                .execute(
+                    "INSERT INTO topic_groups (name, parent_id, sort, created_at, updated_at)
+                 VALUES (?1, ?2, (SELECT MAX(sort) + 1 FROM topic_groups), ?3, ?3)",
+                    (name, parent_id, now()),
+                )
+                .map_err(e)?;
+            Ok(self.conn.last_insert_rowid())
+        })
+    }
+
+    pub fn move_topic_group(&self, id: i64, parent_id: Option<i64>) -> DbResult<()> {
+        self.with_group_path(GroupTree::Image, parent_id, Some(id), || {
+            if self.topic_group_is_default(id)? {
+                return Err("默认分组不能移动".into());
+            }
+            let count = self
+                .conn
+                .execute(
+                    "UPDATE topic_groups SET parent_id = ?1, updated_at = ?2 WHERE id = ?3",
+                    (parent_id, now(), id),
+                )
+                .map_err(e)?;
+            require_updated(count, "生图分组不存在")
+        })
+    }
+
+    pub fn rename_topic_group(&self, id: i64, name: &str) -> DbResult<()> {
+        let count = self
+            .conn
+            .execute(
+                "UPDATE topic_groups SET name = ?1, updated_at = ?2 WHERE id = ?3",
+                (required_group_name(name)?, now(), id),
+            )
+            .map_err(e)?;
+        require_updated(count, "生图分组不存在")
+    }
+
+    pub fn set_topic_group_collapsed(&self, id: i64, collapsed: bool) -> DbResult<()> {
+        let count = self
+            .conn
+            .execute(
+                "UPDATE topic_groups SET collapsed = ?1, updated_at = ?2 WHERE id = ?3",
+                (collapsed, now(), id),
+            )
+            .map_err(e)?;
+        require_updated(count, "生图分组不存在")
+    }
+
+    fn topic_group_is_default(&self, id: i64) -> DbResult<bool> {
+        self.conn
+            .query_row(
+                "SELECT is_default FROM topic_groups WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(e)?
+            .ok_or_else(|| "生图分组不存在".into())
+    }
+
+    pub fn delete_topic_group(&self, id: i64) -> DbResult<()> {
+        let tx = self.conn.unchecked_transaction().map_err(e)?;
+        if self.topic_group_is_default(id)? {
+            return Err("默认分组不能删除".into());
+        }
+        self.require_leaf(GroupTree::Image, id)?;
+        tx.execute(
+            "UPDATE topics SET group_id = ?1 WHERE group_id = ?2",
+            [self.default_topic_group_id()?, id],
+        )
+        .map_err(e)?;
+        tx.execute("DELETE FROM topic_groups WHERE id = ?1", [id])
+            .map_err(e)?;
+        tx.commit().map_err(e)
+    }
+
+    pub fn move_topic_to_group(&self, topic_id: i64, group_id: i64) -> DbResult<()> {
+        self.topic_group_is_default(group_id)?;
+        let count = self
+            .conn
+            .execute(
+                "UPDATE topics SET group_id = ?1 WHERE id = ?2",
+                [group_id, topic_id],
+            )
+            .map_err(e)?;
+        require_updated(count, "话题不存在")
+    }
+
+    // ---------- 生图话题 ----------
+
+    pub fn create_topic(&self) -> DbResult<Topic> {
+        self.create_topic_in_group(None)
+    }
+
+    pub fn create_topic_in_group(&self, group_id: Option<i64>) -> DbResult<Topic> {
+        let group_id = match group_id {
+            Some(id) => {
+                self.topic_group_is_default(id)?;
+                id
+            }
+            None => self.default_topic_group_id()?,
+        };
+        self.conn.execute(
+            "INSERT INTO topics (title, group_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
+            (crate::title::DEFAULT_TOPIC_TITLE, group_id, now()),
+        ).map_err(e)?;
+        let id = self.conn.last_insert_rowid();
+        self.get_topic(id)?
+            .ok_or_else(|| "新建话题后读取失败".to_string())
+    }
+
+    /// 查找组内最近的空话题，避免为判空逐个加载消息和图片。
+    pub fn empty_topic_in_group(&self, group_id: i64) -> DbResult<Option<i64>> {
+        self.conn
+            .query_row(
+                "SELECT id FROM topics WHERE group_id = ?1
+             AND NOT EXISTS (SELECT 1 FROM messages WHERE topic_id = topics.id)
+             ORDER BY updated_at DESC, id DESC LIMIT 1",
+                [group_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(e)
+    }
+
+    const TOPIC_COLS: &'static str = "id, title, title_source, title_error, last_provider_id, last_model_id,
+        last_size, created_at, updated_at, COALESCE(group_id, (SELECT id FROM topic_groups WHERE is_default = 1))";
 
     fn row_topic(r: &rusqlite::Row) -> rusqlite::Result<Topic> {
         Ok(Topic {
@@ -571,18 +960,28 @@ impl Db {
             last_size: r.get(6)?,
             created_at: r.get(7)?,
             updated_at: r.get(8)?,
+            group_id: r.get(9)?,
         })
     }
 
     pub fn list_topics(&self) -> DbResult<Vec<Topic>> {
-        let sql = format!("SELECT {} FROM topics ORDER BY updated_at DESC, id DESC", Self::TOPIC_COLS);
+        let sql = format!(
+            "SELECT {} FROM topics ORDER BY updated_at DESC, id DESC",
+            Self::TOPIC_COLS
+        );
         let mut stmt = self.conn.prepare(&sql).map_err(e)?;
-        stmt.query_map([], Self::row_topic).map_err(e)?.collect::<Result<_, _>>().map_err(e)
+        stmt.query_map([], Self::row_topic)
+            .map_err(e)?
+            .collect::<Result<_, _>>()
+            .map_err(e)
     }
 
     pub fn get_topic(&self, id: i64) -> DbResult<Option<Topic>> {
         let sql = format!("SELECT {} FROM topics WHERE id = ?1", Self::TOPIC_COLS);
-        self.conn.query_row(&sql, [id], Self::row_topic).optional().map_err(e)
+        self.conn
+            .query_row(&sql, [id], Self::row_topic)
+            .optional()
+            .map_err(e)
     }
 
     pub fn set_topic_title(
@@ -601,7 +1000,13 @@ impl Db {
         Ok(())
     }
 
-    pub fn set_topic_selection(&self, id: i64, provider_id: i64, model_id: &str, size: &str) -> DbResult<()> {
+    pub fn set_topic_selection(
+        &self,
+        id: i64,
+        provider_id: i64,
+        model_id: &str,
+        size: &str,
+    ) -> DbResult<()> {
         self.conn
             .execute(
                 "UPDATE topics SET last_provider_id = ?1, last_model_id = ?2, last_size = ?3 WHERE id = ?4",
@@ -613,16 +1018,25 @@ impl Db {
 
     /// 删除话题及其消息记录；不删除图片文件。
     pub fn delete_topic(&self, id: i64) -> DbResult<()> {
-        self.conn.execute("DELETE FROM topics WHERE id = ?1", [id]).map_err(e)?;
+        self.conn
+            .execute("DELETE FROM topics WHERE id = ?1", [id])
+            .map_err(e)?;
         Ok(())
     }
 
     fn touch_topic(&self, id: i64, ts: &str) -> DbResult<()> {
-        self.conn.execute("UPDATE topics SET updated_at = ?1 WHERE id = ?2", (ts, id)).map_err(e)?;
+        self.conn
+            .execute("UPDATE topics SET updated_at = ?1 WHERE id = ?2", (ts, id))
+            .map_err(e)?;
         Ok(())
     }
 
-    pub fn add_user_message(&self, topic_id: i64, content: &str, sent: &SentRequest) -> DbResult<i64> {
+    pub fn add_user_message(
+        &self,
+        topic_id: i64,
+        content: &str,
+        sent: &SentRequest,
+    ) -> DbResult<i64> {
         let ts = now();
         self.conn
             .execute(
@@ -652,7 +1066,13 @@ impl Db {
             .execute(
                 "INSERT INTO messages (topic_id, parent_id, role, content, status, created_at)
                  VALUES (?1, ?2, ?3, '', ?4, ?5)",
-                (topic_id, parent_id, role_str(Role::Assistant), status_str(Status::Pending), &ts),
+                (
+                    topic_id,
+                    parent_id,
+                    role_str(Role::Assistant),
+                    status_str(Status::Pending),
+                    &ts,
+                ),
             )
             .map_err(e)?;
         let id = self.conn.last_insert_rowid();
@@ -707,7 +1127,9 @@ impl Db {
                     http_status: r.get(10)?,
                     response_body: r.get(11)?,
                     error: r.get(12)?,
-                    failures: failures.and_then(|f| serde_json::from_str(&f).ok()).unwrap_or_default(),
+                    failures: failures
+                        .and_then(|f| serde_json::from_str(&f).ok())
+                        .unwrap_or_default(),
                     images: Vec::new(),
                     created_at: r.get(14)?,
                 })
@@ -771,7 +1193,12 @@ impl Db {
             .prepare("SELECT id, name, system_prompt, is_default FROM assistants ORDER BY is_default DESC, sort, id")
             .map_err(e)?;
         stmt.query_map([], |r| {
-            Ok(Assistant { id: r.get(0)?, name: r.get(1)?, system_prompt: r.get(2)?, is_default: r.get(3)? })
+            Ok(Assistant {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                system_prompt: r.get(2)?,
+                is_default: r.get(3)?,
+            })
         })
         .map_err(e)?
         .collect::<Result<_, _>>()
@@ -781,14 +1208,21 @@ impl Db {
     pub fn add_assistant(&self, name: &str, system_prompt: &str) -> DbResult<i64> {
         let name = required_assistant_name(name)?;
         let ts = now();
-        self.conn
-            .execute(
-                "INSERT INTO assistants (name, system_prompt, is_default, sort, created_at, updated_at)
-                 VALUES (?1, ?2, 0, COALESCE((SELECT MAX(sort) + 1 FROM assistants), 0), ?3, ?3)",
-                (name, system_prompt, &ts),
-            )
-            .map_err(e)?;
-        Ok(self.conn.last_insert_rowid())
+        let tx = self.conn.unchecked_transaction().map_err(e)?;
+        tx.execute(
+            "INSERT INTO assistants (name, system_prompt, is_default, sort, created_at, updated_at)
+             VALUES (?1, ?2, 0, COALESCE((SELECT MAX(sort) + 1 FROM assistants), 0), ?3, ?3)",
+            (name, system_prompt, &ts),
+        )
+        .map_err(e)?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO conversation_groups (assistant_id, name, is_default, created_at, updated_at)
+             VALUES (?1, 'default', 1, ?2, ?2)",
+            (id, &ts),
+        ).map_err(e)?;
+        tx.commit().map_err(e)?;
+        Ok(id)
     }
 
     pub fn update_assistant(&self, a: &Assistant) -> DbResult<()> {
@@ -806,20 +1240,171 @@ impl Db {
     pub fn delete_assistant(&self, id: i64) -> DbResult<()> {
         let is_default: Option<bool> = self
             .conn
-            .query_row("SELECT is_default FROM assistants WHERE id = ?1", [id], |r| r.get(0))
+            .query_row(
+                "SELECT is_default FROM assistants WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(e)?;
         if is_default == Some(true) {
             return Err("默认助手不能删除".into());
         }
-        self.conn.execute("DELETE FROM assistants WHERE id = ?1", [id]).map_err(e)?;
+        self.conn
+            .execute("DELETE FROM assistants WHERE id = ?1", [id])
+            .map_err(e)?;
         Ok(())
+    }
+
+    // ---------- 聊天分组 ----------
+
+    pub fn default_conversation_group_id(&self, assistant_id: i64) -> DbResult<i64> {
+        self.conn
+            .query_row(
+                "SELECT id FROM conversation_groups WHERE assistant_id = ?1 AND is_default = 1",
+                [assistant_id],
+                |r| r.get(0),
+            )
+            .map_err(e)
+    }
+
+    pub fn list_conversation_groups(&self, assistant_id: i64) -> DbResult<Vec<ConversationGroup>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, assistant_id, name, is_default, sort, collapsed, parent_id FROM conversation_groups
+             WHERE assistant_id = ?1 ORDER BY is_default DESC, sort, id",
+        ).map_err(e)?;
+        stmt.query_map([assistant_id], |r| {
+            Ok(ConversationGroup {
+                id: r.get(0)?,
+                assistant_id: r.get(1)?,
+                name: r.get(2)?,
+                is_default: r.get(3)?,
+                sort: r.get(4)?,
+                collapsed: r.get(5)?,
+                parent_id: r.get(6)?,
+            })
+        })
+        .map_err(e)?
+        .collect::<Result<_, _>>()
+        .map_err(e)
+    }
+
+    pub fn create_conversation_group(&self, assistant_id: i64, name: &str) -> DbResult<i64> {
+        self.create_conversation_group_under(assistant_id, name, None)
+    }
+
+    pub fn create_conversation_group_under(
+        &self,
+        assistant_id: i64,
+        name: &str,
+        parent_id: Option<i64>,
+    ) -> DbResult<i64> {
+        let name = required_group_name(name)?;
+        self.with_group_path(GroupTree::Chat(assistant_id), parent_id, None, || {
+            self.conn.execute(
+                "INSERT INTO conversation_groups (assistant_id, name, parent_id, sort, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, (SELECT MAX(sort) + 1 FROM conversation_groups WHERE assistant_id = ?1), ?4, ?4)",
+                (assistant_id, name, parent_id, now()),
+            ).map_err(e)?;
+            Ok(self.conn.last_insert_rowid())
+        })
+    }
+
+    pub fn move_conversation_group(
+        &self,
+        assistant_id: i64,
+        id: i64,
+        parent_id: Option<i64>,
+    ) -> DbResult<()> {
+        self.with_group_path(GroupTree::Chat(assistant_id), parent_id, Some(id), || {
+            let (owner, is_default) = self.conversation_group_owner(id)?;
+            if owner != assistant_id {
+                return Err("当前助手下没有该分组".into());
+            }
+            if is_default {
+                return Err("默认分组不能移动".into());
+            }
+            let count = self
+                .conn
+                .execute(
+                    "UPDATE conversation_groups SET parent_id = ?1, updated_at = ?2 WHERE id = ?3",
+                    (parent_id, now(), id),
+                )
+                .map_err(e)?;
+            require_updated(count, "聊天分组不存在")
+        })
+    }
+
+    pub fn rename_conversation_group(&self, id: i64, name: &str) -> DbResult<()> {
+        let count = self
+            .conn
+            .execute(
+                "UPDATE conversation_groups SET name = ?1, updated_at = ?2 WHERE id = ?3",
+                (required_group_name(name)?, now(), id),
+            )
+            .map_err(e)?;
+        require_updated(count, "聊天分组不存在")
+    }
+
+    pub fn set_conversation_group_collapsed(&self, id: i64, collapsed: bool) -> DbResult<()> {
+        let count = self
+            .conn
+            .execute(
+                "UPDATE conversation_groups SET collapsed = ?1, updated_at = ?2 WHERE id = ?3",
+                (collapsed, now(), id),
+            )
+            .map_err(e)?;
+        require_updated(count, "聊天分组不存在")
+    }
+
+    fn conversation_group_owner(&self, id: i64) -> DbResult<(i64, bool)> {
+        self.conn
+            .query_row(
+                "SELECT assistant_id, is_default FROM conversation_groups WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(e)?
+            .ok_or_else(|| "聊天分组不存在".into())
+    }
+
+    pub fn delete_conversation_group(&self, id: i64) -> DbResult<()> {
+        let tx = self.conn.unchecked_transaction().map_err(e)?;
+        let (assistant_id, is_default) = self.conversation_group_owner(id)?;
+        if is_default {
+            return Err("默认分组不能删除".into());
+        }
+        self.require_leaf(GroupTree::Chat(assistant_id), id)?;
+        let default = self.default_conversation_group_id(assistant_id)?;
+        tx.execute(
+            "UPDATE conversations SET group_id = ?1 WHERE group_id = ?2",
+            [default, id],
+        )
+        .map_err(e)?;
+        tx.execute("DELETE FROM conversation_groups WHERE id = ?1", [id])
+            .map_err(e)?;
+        tx.commit().map_err(e)
+    }
+
+    pub fn move_conversation_to_group(&self, conv_id: i64, group_id: i64) -> DbResult<()> {
+        let (owner, _) = self.conversation_group_owner(group_id)?;
+        let count = self
+            .conn
+            .execute(
+                "UPDATE conversations SET group_id = ?1 WHERE id = ?2 AND assistant_id = ?3",
+                [group_id, conv_id, owner],
+            )
+            .map_err(e)?;
+        require_updated(count, "对话不存在或目标分组属于其他助手")
     }
 
     // ---------- 聊天对话 ----------
 
     const CONV_COLS: &'static str =
-        "id, assistant_id, title, title_source, title_error, last_provider_id, last_model_id, updated_at";
+        "id, assistant_id, title, title_source, title_error, last_provider_id,
+        last_model_id, updated_at, COALESCE(group_id, (SELECT id FROM conversation_groups
+        WHERE assistant_id = conversations.assistant_id AND is_default = 1))";
 
     fn row_conversation(r: &rusqlite::Row) -> rusqlite::Result<Conversation> {
         Ok(Conversation {
@@ -831,20 +1416,60 @@ impl Db {
             last_provider_id: r.get(5)?,
             last_model_id: r.get(6)?,
             updated_at: r.get(7)?,
+            group_id: r.get(8)?,
         })
     }
 
     pub fn create_conversation(&self, assistant_id: i64) -> DbResult<Conversation> {
-        let ts = now();
+        self.create_conversation_in_group(assistant_id, None)
+    }
+
+    pub fn create_conversation_in_group(
+        &self,
+        assistant_id: i64,
+        group_id: Option<i64>,
+    ) -> DbResult<Conversation> {
+        let group_id = match group_id {
+            Some(id) => {
+                if self.conversation_group_owner(id)?.0 != assistant_id {
+                    return Err("目标分组属于其他助手".into());
+                }
+                id
+            }
+            None => self.default_conversation_group_id(assistant_id)?,
+        };
         self.conn
             .execute(
-                "INSERT INTO conversations (assistant_id, title, title_source, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?4)",
-                (assistant_id, crate::title::DEFAULT_CONVERSATION_TITLE, TitleSource::Default.as_str(), &ts),
+                "INSERT INTO conversations (assistant_id, title, group_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+                (
+                    assistant_id,
+                    crate::title::DEFAULT_CONVERSATION_TITLE,
+                    group_id,
+                    now(),
+                ),
             )
             .map_err(e)?;
         let id = self.conn.last_insert_rowid();
-        self.get_conversation(id)?.ok_or_else(|| "新建对话后读取失败".to_string())
+        self.get_conversation(id)?
+            .ok_or_else(|| "新建对话后读取失败".to_string())
+    }
+
+    pub fn empty_conversation_in_group(
+        &self,
+        assistant_id: i64,
+        group_id: i64,
+    ) -> DbResult<Option<i64>> {
+        self.conn
+            .query_row(
+                "SELECT id FROM conversations WHERE assistant_id = ?1 AND group_id = ?2
+             AND NOT EXISTS (SELECT 1 FROM chat_messages WHERE conversation_id = conversations.id)
+             ORDER BY updated_at DESC, id DESC LIMIT 1",
+                [assistant_id, group_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(e)
     }
 
     /// 该助手的对话，最近更新在前。
@@ -854,12 +1479,21 @@ impl Db {
             Self::CONV_COLS
         );
         let mut stmt = self.conn.prepare(&sql).map_err(e)?;
-        stmt.query_map([assistant_id], Self::row_conversation).map_err(e)?.collect::<Result<_, _>>().map_err(e)
+        stmt.query_map([assistant_id], Self::row_conversation)
+            .map_err(e)?
+            .collect::<Result<_, _>>()
+            .map_err(e)
     }
 
     pub fn get_conversation(&self, id: i64) -> DbResult<Option<Conversation>> {
-        let sql = format!("SELECT {} FROM conversations WHERE id = ?1", Self::CONV_COLS);
-        self.conn.query_row(&sql, [id], Self::row_conversation).optional().map_err(e)
+        let sql = format!(
+            "SELECT {} FROM conversations WHERE id = ?1",
+            Self::CONV_COLS
+        );
+        self.conn
+            .query_row(&sql, [id], Self::row_conversation)
+            .optional()
+            .map_err(e)
     }
 
     pub fn set_conversation_title(
@@ -878,7 +1512,12 @@ impl Db {
         Ok(())
     }
 
-    pub fn set_conversation_model(&self, id: i64, provider_id: i64, model_id: &str) -> DbResult<()> {
+    pub fn set_conversation_model(
+        &self,
+        id: i64,
+        provider_id: i64,
+        model_id: &str,
+    ) -> DbResult<()> {
         self.conn
             .execute(
                 "UPDATE conversations SET last_provider_id = ?1, last_model_id = ?2 WHERE id = ?3",
@@ -889,7 +1528,9 @@ impl Db {
     }
 
     pub fn delete_conversation(&self, id: i64) -> DbResult<()> {
-        self.conn.execute("DELETE FROM conversations WHERE id = ?1", [id]).map_err(e)?;
+        self.conn
+            .execute("DELETE FROM conversations WHERE id = ?1", [id])
+            .map_err(e)?;
         Ok(())
     }
 
@@ -897,13 +1538,22 @@ impl Db {
     pub fn conversation_is_empty(&self, id: i64) -> DbResult<bool> {
         let n: i64 = self
             .conn
-            .query_row("SELECT COUNT(*) FROM chat_messages WHERE conversation_id = ?1", [id], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM chat_messages WHERE conversation_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
             .map_err(e)?;
         Ok(n == 0)
     }
 
     fn touch_conversation(&self, id: i64, ts: &str) -> DbResult<()> {
-        self.conn.execute("UPDATE conversations SET updated_at = ?1 WHERE id = ?2", (ts, id)).map_err(e)?;
+        self.conn
+            .execute(
+                "UPDATE conversations SET updated_at = ?1 WHERE id = ?2",
+                (ts, id),
+            )
+            .map_err(e)?;
         Ok(())
     }
 
@@ -1001,7 +1651,11 @@ impl Db {
 /// 助手名称必填，去掉首尾空白。
 fn required_assistant_name(name: &str) -> DbResult<&str> {
     let name = name.trim();
-    if name.is_empty() { Err("请填写助手名称".into()) } else { Ok(name) }
+    if name.is_empty() {
+        Err("请填写助手名称".into())
+    } else {
+        Ok(name)
+    }
 }
 
 /// 字号限制在 12–18。

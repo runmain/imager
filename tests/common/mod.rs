@@ -25,15 +25,30 @@ pub struct Reply {
 
 impl Reply {
     pub fn json(status: u16, body: &str) -> Reply {
-        Reply { status, content_type: "application/json", body: body.as_bytes().to_vec() }
+        Reply {
+            status,
+            content_type: "application/json",
+            body: body.as_bytes().to_vec(),
+        }
     }
     /// SSE 流：每个 `(event, data)` 输出为 `event:` + `data:` + 空行。
     pub fn sse(events: &[(&str, &str)]) -> Reply {
-        let body: String = events.iter().map(|(e, d)| format!("event: {e}\ndata: {d}\n\n")).collect();
-        Reply { status: 200, content_type: "text/event-stream", body: body.into_bytes() }
+        let body: String = events
+            .iter()
+            .map(|(e, d)| format!("event: {e}\ndata: {d}\n\n"))
+            .collect();
+        Reply {
+            status: 200,
+            content_type: "text/event-stream",
+            body: body.into_bytes(),
+        }
     }
     pub fn bytes(content_type: &'static str, body: Vec<u8>) -> Reply {
-        Reply { status: 200, content_type, body }
+        Reply {
+            status: 200,
+            content_type,
+            body,
+        }
     }
 }
 
@@ -46,8 +61,10 @@ impl MockServer {
     pub fn start(routes: Vec<(&str, Reply)>) -> MockServer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let routes: HashMap<String, Reply> =
-            routes.into_iter().map(|(p, r)| (p.to_string(), r)).collect();
+        let routes: HashMap<String, Reply> = routes
+            .into_iter()
+            .map(|(p, r)| (p.to_string(), r))
+            .collect();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let rec = requests.clone();
         thread::spawn(move || {

@@ -50,7 +50,11 @@ pub struct GenerationOutcome {
 
 /// 拼接地址：去掉 base 尾部 `/` 与 path 开头 `/`，避免出现 `//`。
 pub fn join_url(base: &str, path: &str) -> String {
-    format!("{}/{}", base.trim().trim_end_matches('/'), path.trim_start_matches('/'))
+    format!(
+        "{}/{}",
+        base.trim().trim_end_matches('/'),
+        path.trim_start_matches('/')
+    )
 }
 
 pub fn generation_body(req: &GenerateRequest) -> Value {
@@ -91,7 +95,9 @@ fn net_error(err: &reqwest::Error, timeout_secs: u64) -> String {
 fn authorize(req: RequestBuilder, kind: ProviderKind, key: &str) -> RequestBuilder {
     match kind {
         ProviderKind::OpenAI => req.bearer_auth(key),
-        ProviderKind::Anthropic => req.header("x-api-key", key).header("anthropic-version", ANTHROPIC_VERSION),
+        ProviderKind::Anthropic => req
+            .header("x-api-key", key)
+            .header("anthropic-version", ANTHROPIC_VERSION),
     }
 }
 
@@ -108,7 +114,10 @@ pub fn list_models(kind: ProviderKind, base: &str, key: &str) -> Result<Vec<Stri
         .map_err(|err| net_error(&err, MODELS_TIMEOUT_SECS))?;
     let (status, text) = read_text(resp)?;
     if !(200..300).contains(&status) {
-        return Err(format!("HTTP {status}: {}", truncate(&text, MODELS_ERROR_CHARS)));
+        return Err(format!(
+            "HTTP {status}: {}",
+            truncate(&text, MODELS_ERROR_CHARS)
+        ));
     }
     let json: Value = serde_json::from_str(&text)
         .map_err(|_| format!("模型列表不是 JSON：{}", truncate(&text, MODELS_ERROR_CHARS)))?;
@@ -116,17 +125,29 @@ pub fn list_models(kind: ProviderKind, base: &str, key: &str) -> Result<Vec<Stri
         .get("data")
         .and_then(Value::as_array)
         .map(|items| {
-            items.iter().filter_map(|m| m.get("id").and_then(Value::as_str)).map(String::from).collect()
+            items
+                .iter()
+                .filter_map(|m| m.get("id").and_then(Value::as_str))
+                .map(String::from)
+                .collect()
         })
         .unwrap_or_default();
     if ids.is_empty() {
-        return Err(format!("返回中没有模型：{}", truncate(&text, MODELS_ERROR_CHARS)));
+        return Err(format!(
+            "返回中没有模型：{}",
+            truncate(&text, MODELS_ERROR_CHARS)
+        ));
     }
     Ok(ids)
 }
 
 fn download(client: &Client, url: &str) -> Result<(Vec<u8>, String), String> {
-    let resp = client.get(url).send().map_err(|err| format!("下载失败：{} {url}", net_error(&err, GENERATION_TIMEOUT_SECS)))?;
+    let resp = client.get(url).send().map_err(|err| {
+        format!(
+            "下载失败：{} {url}",
+            net_error(&err, GENERATION_TIMEOUT_SECS)
+        )
+    })?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         return Err(format!("下载失败：HTTP {status} {url}"));
@@ -137,7 +158,9 @@ fn download(client: &Client, url: &str) -> Result<(Vec<u8>, String), String> {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("未知类型")
         .to_string();
-    let bytes = resp.bytes().map_err(|err| format!("下载失败：{err} {url}"))?;
+    let bytes = resp
+        .bytes()
+        .map_err(|err| format!("下载失败：{err} {url}"))?;
     Ok((bytes.to_vec(), content_type))
 }
 
@@ -150,7 +173,12 @@ fn dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
 }
 
 /// 调用生图接口，解析全部候选并落盘；任何失败都体现在返回值中，不 panic、不吞错。
-pub fn generate_images(base: &str, key: &str, req: &GenerateRequest, image_dir: &Path) -> GenerationOutcome {
+pub fn generate_images(
+    base: &str,
+    key: &str,
+    req: &GenerateRequest,
+    image_dir: &Path,
+) -> GenerationOutcome {
     let mut out = GenerationOutcome::default();
     let http = match client(GENERATION_TIMEOUT_SECS) {
         Ok(c) => c,
@@ -180,7 +208,10 @@ pub fn generate_images(base: &str, key: &str, req: &GenerateRequest, image_dir: 
     };
     out.http_status = Some(status);
     if !(200..300).contains(&status) {
-        out.error = Some(format!("HTTP {status}: {}", truncate(&text, ERROR_BODY_CHARS)));
+        out.error = Some(format!(
+            "HTTP {status}: {}",
+            truncate(&text, ERROR_BODY_CHARS)
+        ));
         out.response_body = Some(text);
         return out;
     }
@@ -204,7 +235,10 @@ pub fn generate_images(base: &str, key: &str, req: &GenerateRequest, image_dir: 
         match saved {
             Ok((len, format, path, (width, height))) => {
                 if cand.kind == SourceKind::Base64 {
-                    replacements.push((cand.value.clone(), format!("<base64 {len} bytes -> {}>", path.display())));
+                    replacements.push((
+                        cand.value.clone(),
+                        format!("<base64 {len} bytes -> {}>", path.display()),
+                    ));
                 }
                 out.images.push(SavedImage {
                     path,
@@ -217,7 +251,10 @@ pub fn generate_images(base: &str, key: &str, req: &GenerateRequest, image_dir: 
             }
             Err(reason) => {
                 if cand.kind == SourceKind::Base64 {
-                    replacements.push((cand.value.clone(), format!("<base64 {} chars, not saved>", cand.value.len())));
+                    replacements.push((
+                        cand.value.clone(),
+                        format!("<base64 {} chars, not saved>", cand.value.len()),
+                    ));
                 }
                 out.failures.push(reason);
             }
@@ -237,7 +274,11 @@ pub fn generate_images(base: &str, key: &str, req: &GenerateRequest, image_dir: 
 /// 解析 `/responses` 返回文本：优先顶层 `output_text`，否则拼接 `output[].content[]` 中的 `output_text`。
 pub fn parse_responses_text(body: &str) -> Option<String> {
     let json: Value = serde_json::from_str(body).ok()?;
-    if let Some(t) = json.get("output_text").and_then(Value::as_str).filter(|t| !t.trim().is_empty()) {
+    if let Some(t) = json
+        .get("output_text")
+        .and_then(Value::as_str)
+        .filter(|t| !t.trim().is_empty())
+    {
         return Some(t.to_string());
     }
     let text: String = json
@@ -267,7 +308,13 @@ pub fn parse_messages_text(body: &str) -> Option<String> {
 }
 
 /// 生成标题：OpenAI 走 `/responses`，Anthropic 走 `/messages`（均为非流式）。
-pub fn generate_title(kind: ProviderKind, base: &str, key: &str, model: &str, input: &str) -> Result<String, String> {
+pub fn generate_title(
+    kind: ProviderKind,
+    base: &str,
+    key: &str,
+    model: &str,
+    input: &str,
+) -> Result<String, String> {
     let (path, body) = match kind {
         ProviderKind::OpenAI => ("/responses", json!({ "model": model, "input": input })),
         ProviderKind::Anthropic => (
@@ -279,17 +326,29 @@ pub fn generate_title(kind: ProviderKind, base: &str, key: &str, model: &str, in
             }),
         ),
     };
-    let req = client(TITLE_TIMEOUT_SECS)?.post(join_url(base, path)).json(&body);
-    let resp = authorize(req, kind, key).send().map_err(|err| net_error(&err, TITLE_TIMEOUT_SECS))?;
+    let req = client(TITLE_TIMEOUT_SECS)?
+        .post(join_url(base, path))
+        .json(&body);
+    let resp = authorize(req, kind, key)
+        .send()
+        .map_err(|err| net_error(&err, TITLE_TIMEOUT_SECS))?;
     let (status, text) = read_text(resp)?;
     if !(200..300).contains(&status) {
-        return Err(format!("HTTP {status}: {}", truncate(&text, MODELS_ERROR_CHARS)));
+        return Err(format!(
+            "HTTP {status}: {}",
+            truncate(&text, MODELS_ERROR_CHARS)
+        ));
     }
     let parsed = match kind {
         ProviderKind::OpenAI => parse_responses_text(&text),
         ProviderKind::Anthropic => parse_messages_text(&text),
     };
-    parsed.ok_or_else(|| format!("标题接口返回中没有文本：{}", truncate(&text, MODELS_ERROR_CHARS)))
+    parsed.ok_or_else(|| {
+        format!(
+            "标题接口返回中没有文本：{}",
+            truncate(&text, MODELS_ERROR_CHARS)
+        )
+    })
 }
 
 // ---------- 聊天 ----------
@@ -317,7 +376,12 @@ pub fn build_history(stored: &[(Role, &str, Status)], next_user: &str) -> Vec<(R
 }
 
 /// 构造流式对话请求体。系统提示词为空时不出现 `instructions` / `system` 字段。
-pub fn chat_body(kind: ProviderKind, model: &str, system: &str, history: &[(Role, String)]) -> Value {
+pub fn chat_body(
+    kind: ProviderKind,
+    model: &str,
+    system: &str,
+    history: &[(Role, String)],
+) -> Value {
     let system = system.trim();
     match kind {
         ProviderKind::OpenAI => {
@@ -340,12 +404,15 @@ pub fn chat_body(kind: ProviderKind, model: &str, system: &str, history: &[(Role
             let messages: Vec<Value> = history
                 .iter()
                 .map(|(role, text)| {
-                    let role = if *role == Role::User { "user" } else { "assistant" };
+                    let role = if *role == Role::User {
+                        "user"
+                    } else {
+                        "assistant"
+                    };
                     json!({ "role": role, "content": [{ "type": "text", "text": text }] })
                 })
                 .collect();
-            let mut body =
-                json!({ "model": model, "max_tokens": ANTHROPIC_MAX_TOKENS, "messages": messages, "stream": true });
+            let mut body = json!({ "model": model, "max_tokens": ANTHROPIC_MAX_TOKENS, "messages": messages, "stream": true });
             if !system.is_empty() {
                 body["system"] = json!(system);
             }
@@ -372,20 +439,30 @@ fn event_error(ev: &Value) -> String {
 }
 
 /// 处理一条 SSE `data` 负载；返回 `Some(Ok(()))` 表示流结束，`Some(Err)` 表示上游报错。
-fn handle_event(kind: ProviderKind, data: &str, text: &mut String, on_delta: &mut dyn FnMut(&str)) -> Option<Result<(), String>> {
+fn handle_event(
+    kind: ProviderKind,
+    data: &str,
+    text: &mut String,
+    on_delta: &mut dyn FnMut(&str),
+) -> Option<Result<(), String>> {
     let ev: Value = serde_json::from_str(data).ok()?;
     let ty = ev.get("type").and_then(Value::as_str).unwrap_or("");
     let delta = match (kind, ty) {
-        (ProviderKind::OpenAI, "response.output_text.delta") => ev.get("delta").and_then(Value::as_str),
+        (ProviderKind::OpenAI, "response.output_text.delta") => {
+            ev.get("delta").and_then(Value::as_str)
+        }
         (ProviderKind::Anthropic, "content_block_delta")
             if ev.pointer("/delta/type").and_then(Value::as_str) == Some("text_delta") =>
         {
             ev.pointer("/delta/text").and_then(Value::as_str)
         }
-        (ProviderKind::OpenAI, "response.completed") | (ProviderKind::Anthropic, "message_stop") => {
+        (ProviderKind::OpenAI, "response.completed")
+        | (ProviderKind::Anthropic, "message_stop") => {
             return Some(Ok(()));
         }
-        (_, "error") | (ProviderKind::OpenAI, "response.failed") => return Some(Err(event_error(&ev))),
+        (_, "error") | (ProviderKind::OpenAI, "response.failed") => {
+            return Some(Err(event_error(&ev)));
+        }
         _ => None,
     };
     if let Some(d) = delta {
@@ -416,7 +493,10 @@ pub fn stream_chat(
         ProviderKind::OpenAI => "/responses",
         ProviderKind::Anthropic => "/messages",
     };
-    let req = http.post(join_url(base, path)).header("accept", "text/event-stream").json(body);
+    let req = http
+        .post(join_url(base, path))
+        .header("accept", "text/event-stream")
+        .json(body);
     let resp = match authorize(req, kind, key).send() {
         Ok(r) => r,
         Err(err) => {
@@ -440,7 +520,10 @@ pub fn stream_chat(
             }
         };
         if !(200..300).contains(&status) {
-            out.error = Some(format!("HTTP {status}: {}", truncate(&text, ERROR_BODY_CHARS)));
+            out.error = Some(format!(
+                "HTTP {status}: {}",
+                truncate(&text, ERROR_BODY_CHARS)
+            ));
             return out;
         }
         let parsed = match kind {
@@ -452,7 +535,12 @@ pub fn stream_chat(
                 on_delta(&t);
                 out.text = t;
             }
-            None => out.error = Some(format!("返回中没有文本：{}", truncate(&text, ERROR_BODY_CHARS))),
+            None => {
+                out.error = Some(format!(
+                    "返回中没有文本：{}",
+                    truncate(&text, ERROR_BODY_CHARS)
+                ))
+            }
         }
         return out;
     }
@@ -503,7 +591,11 @@ pub fn stream_chat(
         }
     }
     if out.text.is_empty() {
-        out.error = Some(if finished { "返回中没有文本".into() } else { "连接提前结束，没有收到回复".into() });
+        out.error = Some(if finished {
+            "返回中没有文本".into()
+        } else {
+            "连接提前结束，没有收到回复".into()
+        });
     } else if !finished {
         out.error = Some("连接提前结束，回复可能不完整".into());
     }

@@ -1,8 +1,11 @@
 //! macOS 菜单栏图标：关闭窗口时隐藏到菜单栏并隐藏 Dock 图标，单击图标重新显示窗口与 Dock 图标；菜单提供“显示 Imager”“退出”。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
-use eframe::egui;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -13,9 +16,21 @@ pub struct Tray {
     _icon: TrayIcon,
 }
 
-/// 必须在主线程、事件循环启动后创建（eframe 的 app 创建回调中）。
-pub fn install(ctx: &egui::Context) -> Result<Tray, String> {
-    let png = image::load_from_memory(include_bytes!("../assets/tray.png")).map_err(|e| e.to_string())?.to_rgba8();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayEvent {
+    Show,
+    Quit,
+}
+
+/// GUI 无关回调；接收方将事件转发到自己的 UI 线程。
+pub fn install_with_handler(
+    handler: impl Fn(TrayEvent) + Send + Sync + 'static,
+) -> Result<Tray, String> {
+    QUIT.store(false, Ordering::SeqCst);
+    let handler = Arc::new(handler);
+    let png = image::load_from_memory(include_bytes!("../assets/tray.png"))
+        .map_err(|e| e.to_string())?
+        .to_rgba8();
     let (w, h) = png.dimensions();
     let icon = tray_icon::Icon::from_rgba(png.into_raw(), w, h).map_err(|e| e.to_string())?;
 
@@ -34,21 +49,24 @@ pub fn install(ctx: &egui::Context) -> Result<Tray, String> {
         .build()
         .map_err(|e| e.to_string())?;
 
-    let click_ctx = ctx.clone();
+    let click_handler = handler.clone();
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-            show_window(&click_ctx);
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = event
+        {
+            click_handler(TrayEvent::Show);
         }
     }));
-    let menu_ctx = ctx.clone();
     let (show_id, quit_id) = (show.id().clone(), quit.id().clone());
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         if event.id == quit_id {
             QUIT.store(true, Ordering::SeqCst);
-        }
-        if event.id == show_id || event.id == quit_id {
-            // 退出也先唤醒窗口：隐藏状态下 eframe 不跑帧，无法处理关闭命令
-            show_window(&menu_ctx);
+            handler(TrayEvent::Quit);
+        } else if event.id == show_id {
+            handler(TrayEvent::Show);
         }
     }));
     Ok(Tray { _icon: tray })
@@ -64,20 +82,30 @@ pub fn set_dock_visible(visible: bool) {
     use objc2_app_kit::NSApplicationActivationPolicy as Policy;
     if let Some(mtm) = objc2::MainThreadMarker::new() {
         let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-        app.setActivationPolicy(if visible { Policy::Regular } else { Policy::Accessory });
+        app.setActivationPolicy(if visible {
+            Policy::Regular
+        } else {
+            Policy::Accessory
+        });
     }
 }
 
-/// 隐藏的窗口不会收到重绘，eframe 的视口命令得不到处理，因此直接用 AppKit 显示并激活。
-fn show_window(ctx: &egui::Context) {
-    set_dock_visible(true);
-    if let Some(mtm) = objc2::MainThreadMarker::new() {
-        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-        for window in app.windows().iter() {
-            window.makeKeyAndOrderFront(None);
-        }
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
-    }
-    ctx.request_repaint();
+/// 后台点击关闭按钮时应用可能没有 key/main window，只隐藏回调指向的窗口。
+pub fn hide_window(target: &impl HasWindowHandle) -> bool {
+    let Ok(handle) = target.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return false;
+    };
+    let Some(_mtm) = objc2::MainThreadMarker::new() else {
+        return false;
+    };
+    // SAFETY: AppKit 句柄在借用期内提供有效的 NSView，且此处已确认在主线程。
+    let view = unsafe { appkit.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+    let Some(window) = view.window() else {
+        return false;
+    };
+    window.orderOut(None);
+    !window.isVisible()
 }

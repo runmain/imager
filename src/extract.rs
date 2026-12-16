@@ -29,7 +29,8 @@ static DATA_URI: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=_-]+").unwrap());
 static MD_IMAGE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"!\[[^\]]*\]\((https?://[^)\s]+)\)").unwrap());
-static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://[^\s"'<>()\[\]]+"#).unwrap());
+static LINK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"https?://[^\s"'<>()\[\]]+"#).unwrap());
 
 pub fn extract_candidates(body: &str) -> Vec<Candidate> {
     let mut out = Vec::new();
@@ -81,18 +82,26 @@ fn classify(field: &str, value: &str, as_url: bool) -> Option<Candidate> {
     } else {
         SourceKind::Base64
     };
-    Some(Candidate { field: field.to_string(), kind, value: value.to_string() })
+    Some(Candidate {
+        field: field.to_string(),
+        kind,
+        value: value.to_string(),
+    })
 }
 
 fn from_data_item(item: &Value) -> Option<Candidate> {
     let obj = item.as_object()?;
     let b64 = B64_FIELDS.iter().find_map(|f| {
-        obj.get(*f).and_then(Value::as_str).and_then(|v| classify(f, v, false))
+        obj.get(*f)
+            .and_then(Value::as_str)
+            .and_then(|v| classify(f, v, false))
     });
     b64.or_else(|| {
         URL_FIELDS.iter().find_map(|f| {
             let v = obj.get(*f)?;
-            let s = v.as_str().or_else(|| v.get("url").and_then(Value::as_str))?;
+            let s = v
+                .as_str()
+                .or_else(|| v.get("url").and_then(Value::as_str))?;
             classify(f, s, true)
         })
     })
@@ -124,7 +133,11 @@ fn scan_json(key: &str, v: &Value, out: &mut Vec<Candidate>) {
                 for m in DATA_URI.find_iter(s) {
                     push_unique(
                         out,
-                        Candidate { field: key.to_string(), kind: SourceKind::Base64, value: m.as_str().into() },
+                        Candidate {
+                            field: key.to_string(),
+                            kind: SourceKind::Base64,
+                            value: m.as_str().into(),
+                        },
                     );
                 }
             }
@@ -134,7 +147,11 @@ fn scan_json(key: &str, v: &Value, out: &mut Vec<Candidate>) {
 }
 
 fn scan_text(body: &str, out: &mut Vec<Candidate>) {
-    let text = |kind, value: &str| Candidate { field: "text".into(), kind, value: value.to_string() };
+    let text = |kind, value: &str| Candidate {
+        field: "text".into(),
+        kind,
+        value: value.to_string(),
+    };
     for m in DATA_URI.find_iter(body) {
         push_unique(out, text(SourceKind::Base64, m.as_str()));
     }
@@ -142,7 +159,9 @@ fn scan_text(body: &str, out: &mut Vec<Candidate>) {
         push_unique(out, text(SourceKind::Url, &cap[1]));
     }
     for m in LINK.find_iter(body) {
-        let link = m.as_str().trim_end_matches(['.', ',', ';', ':', '!', '?', '。', '，']);
+        let link = m
+            .as_str()
+            .trim_end_matches(['.', ',', ';', ':', '!', '?', '。', '，']);
         push_unique(out, text(SourceKind::Url, link));
     }
 }
@@ -157,7 +176,9 @@ pub fn redact(body: &str, replacements: &[(String, String)]) -> String {
             redact_value(&mut json, replacements);
             serde_json::to_string(&json).unwrap_or_else(|_| body.to_string())
         }
-        Err(_) => replacements.iter().fold(body.to_string(), |acc, (from, to)| acc.replace(from, to)),
+        Err(_) => replacements
+            .iter()
+            .fold(body.to_string(), |acc, (from, to)| acc.replace(from, to)),
     }
 }
 
@@ -181,7 +202,11 @@ mod tests {
     use super::*;
 
     fn c(field: &str, kind: SourceKind, value: &str) -> Candidate {
-        Candidate { field: field.into(), kind, value: value.into() }
+        Candidate {
+            field: field.into(),
+            kind,
+            value: value.into(),
+        }
     }
 
     // AC-007
@@ -214,9 +239,22 @@ mod tests {
         let body = r#"{"result":{"images":[{"image_base64":"QUJD"},{"download_url":"https://cdn/x.webp"}],
             "note":"see data:image/jpeg;base64,REVG end","homepage":"not a url"}}"#;
         let got = extract_candidates(body);
-        assert!(got.contains(&c("image_base64", SourceKind::Base64, "QUJD")), "{got:?}");
-        assert!(got.contains(&c("download_url", SourceKind::Url, "https://cdn/x.webp")), "{got:?}");
-        assert!(got.contains(&c("note", SourceKind::Base64, "data:image/jpeg;base64,REVG")), "{got:?}");
+        assert!(
+            got.contains(&c("image_base64", SourceKind::Base64, "QUJD")),
+            "{got:?}"
+        );
+        assert!(
+            got.contains(&c("download_url", SourceKind::Url, "https://cdn/x.webp")),
+            "{got:?}"
+        );
+        assert!(
+            got.contains(&c(
+                "note",
+                SourceKind::Base64,
+                "data:image/jpeg;base64,REVG"
+            )),
+            "{got:?}"
+        );
         assert_eq!(got.len(), 3, "{got:?}");
     }
 
@@ -248,12 +286,18 @@ mod tests {
     #[test]
     fn redact_replaces_values() {
         let body = r#"{"created":1,"data":[{"b64_json":"AAAA","revised_prompt":"p"}]}"#;
-        let out = redact(body, &[("AAAA".into(), "<base64 3 bytes -> /p.png>".into())]);
+        let out = redact(
+            body,
+            &[("AAAA".into(), "<base64 3 bytes -> /p.png>".into())],
+        );
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["data"][0]["b64_json"], "<base64 3 bytes -> /p.png>");
         assert_eq!(v["data"][0]["revised_prompt"], "p");
         assert_eq!(v["created"], 1);
-        assert_eq!(redact("x AAAA y", &[("AAAA".into(), "<b>".into())]), "x <b> y");
+        assert_eq!(
+            redact("x AAAA y", &[("AAAA".into(), "<b>".into())]),
+            "x <b> y"
+        );
         assert_eq!(redact(body, &[]), body);
     }
 }

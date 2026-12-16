@@ -58,7 +58,10 @@ const URL_SAFE_LENIENT: GeneralPurpose = GeneralPurpose::new(&base64::alphabet::
 /// 解码 base64；兼容 `data:image/...;base64,` 前缀、换行空白、URL-safe 字母表与缺失填充。
 pub fn decode_base64(s: &str) -> Result<Vec<u8>, String> {
     let payload = match s.trim_start().strip_prefix("data:") {
-        Some(rest) => rest.split_once(',').map(|(_, b)| b).ok_or("data URI 缺少逗号")?,
+        Some(rest) => rest
+            .split_once(',')
+            .map(|(_, b)| b)
+            .ok_or("data URI 缺少逗号")?,
         None => s,
     };
     let compact: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
@@ -79,16 +82,26 @@ pub fn expand_tilde(p: &str) -> PathBuf {
 }
 
 /// 保存为 `{dir}/{stamp}.{ext}`，`stamp` 为 `yyyyMMddHHmmssSSS`；重名追加 `_1`、`_2`…，绝不覆盖；目录不存在时创建。
-pub fn save_image(dir: &Path, bytes: &[u8], format: ImageFormat, stamp: &str) -> Result<PathBuf, String> {
+pub fn save_image(
+    dir: &Path,
+    bytes: &[u8],
+    format: ImageFormat,
+    stamp: &str,
+) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("无法创建图片目录 {}：{e}", dir.display()))?;
     let ext = format.ext();
     for n in 0usize.. {
-        let name = if n == 0 { format!("{stamp}.{ext}") } else { format!("{stamp}_{n}.{ext}") };
+        let name = if n == 0 {
+            format!("{stamp}.{ext}")
+        } else {
+            format!("{stamp}_{n}.{ext}")
+        };
         let path = dir.join(name);
         // create_new 原子地保证不覆盖已有文件（含并发写入）
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut f) => {
-                f.write_all(bytes).map_err(|e| format!("写入图片失败 {}：{e}", path.display()))?;
+                f.write_all(bytes)
+                    .map_err(|e| format!("写入图片失败 {}：{e}", path.display()))?;
                 return Ok(path);
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
@@ -122,7 +135,10 @@ mod tests {
     #[test]
     fn decodes_variants() {
         assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
-        assert_eq!(decode_base64("data:image/png;base64,aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(
+            decode_base64("data:image/png;base64,aGVsbG8=").unwrap(),
+            b"hello"
+        );
         assert_eq!(decode_base64("aGVs\nbG8=\n").unwrap(), b"hello");
         assert_eq!(decode_base64("aGVsbG8").unwrap(), b"hello");
         assert_eq!(decode_base64("-_8").unwrap(), vec![0xfb, 0xff]);

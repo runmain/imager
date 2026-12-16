@@ -57,7 +57,10 @@ pub fn resolve_target(
     match provider_enabled {
         None => Err("标题供应商不存在".into()),
         Some(false) => Err("标题供应商已禁用".into()),
-        Some(true) => Ok(TitleTarget { provider_id, model: model.to_string() }),
+        Some(true) => Ok(TitleTarget {
+            provider_id,
+            model: model.to_string(),
+        }),
     }
 }
 
@@ -88,7 +91,13 @@ pub fn clean_title(raw: &str) -> Option<String> {
         if s.is_empty() {
             return None;
         }
-        Some(s.chars().take(MAX_TITLE_CHARS).collect::<String>().trim_end().to_string())
+        Some(
+            s.chars()
+                .take(MAX_TITLE_CHARS)
+                .collect::<String>()
+                .trim_end()
+                .to_string(),
+        )
     })
 }
 
@@ -97,7 +106,11 @@ pub fn fallback_title(prompt: &str) -> String {
     let collapsed = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
     let title: String = collapsed.chars().take(MAX_TITLE_CHARS).collect();
     let title = title.trim_end();
-    if title.is_empty() { DEFAULT_TOPIC_TITLE.to_string() } else { title.to_string() }
+    if title.is_empty() {
+        DEFAULT_TOPIC_TITLE.to_string()
+    } else {
+        title.to_string()
+    }
 }
 
 /// 只有从未生成过标题的话题才自动生成（只触发一次）。
@@ -116,7 +129,12 @@ mod tests {
 
     #[test]
     fn source_roundtrip() {
-        for s in [TitleSource::Default, TitleSource::Fallback, TitleSource::Generated, TitleSource::Manual] {
+        for s in [
+            TitleSource::Default,
+            TitleSource::Fallback,
+            TitleSource::Generated,
+            TitleSource::Manual,
+        ] {
             assert_eq!(TitleSource::parse(s.as_str()), s);
         }
         assert_eq!(TitleSource::parse("???"), TitleSource::Default);
@@ -127,12 +145,31 @@ mod tests {
     fn target_requires_provider_model_and_enabled() {
         assert_eq!(
             resolve_target(Some(3), " gpt-4o-mini ", Some(true)),
-            Ok(TitleTarget { provider_id: 3, model: "gpt-4o-mini".into() })
+            Ok(TitleTarget {
+                provider_id: 3,
+                model: "gpt-4o-mini".into()
+            })
         );
-        assert!(resolve_target(None, "m", None).unwrap_err().contains("未配置标题供应商"));
-        assert!(resolve_target(Some(3), "  ", Some(true)).unwrap_err().contains("未指定标题模型"));
-        assert!(resolve_target(Some(3), "m", Some(false)).unwrap_err().contains("禁用"));
-        assert!(resolve_target(Some(3), "m", None).unwrap_err().contains("不存在"));
+        assert!(
+            resolve_target(None, "m", None)
+                .unwrap_err()
+                .contains("未配置标题供应商")
+        );
+        assert!(
+            resolve_target(Some(3), "  ", Some(true))
+                .unwrap_err()
+                .contains("未指定标题模型")
+        );
+        assert!(
+            resolve_target(Some(3), "m", Some(false))
+                .unwrap_err()
+                .contains("禁用")
+        );
+        assert!(
+            resolve_target(Some(3), "m", None)
+                .unwrap_err()
+                .contains("不存在")
+        );
     }
 
     #[test]
@@ -144,7 +181,10 @@ mod tests {
     // BN-009
     #[test]
     fn clean_title_strips_and_truncates() {
-        assert_eq!(clean_title("  「橘猫晒太阳」\n").as_deref(), Some("橘猫晒太阳"));
+        assert_eq!(
+            clean_title("  「橘猫晒太阳」\n").as_deref(),
+            Some("橘猫晒太阳")
+        );
         assert_eq!(clean_title("\"Cat\"").as_deref(), Some("Cat"));
         assert_eq!(clean_title("标题：《一二三》").as_deref(), Some("一二三"));
         let long = clean_title("一二三四五六七八九十十一十二").unwrap();
@@ -156,7 +196,10 @@ mod tests {
     // AC-017
     #[test]
     fn fallback_uses_first_10_chars() {
-        assert_eq!(fallback_title("  企业级 Web 系统高保真 UI  "), "企业级 Web 系统");
+        assert_eq!(
+            fallback_title("  企业级 Web 系统高保真 UI  "),
+            "企业级 Web 系统"
+        );
         assert_eq!(fallback_title("猫\n狗"), "猫 狗");
         assert_eq!(fallback_title("   "), DEFAULT_TOPIC_TITLE);
     }
