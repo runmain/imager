@@ -857,6 +857,45 @@ fn anthropic_stream_and_separate_title_provider(cx: &mut TestAppContext) {
     assert!(req[0].body.contains("title-model") && req[0].body.contains("你好呀"));
 }
 
+// gpui-migration-and-groups AC-010 / BN-009：短标签两侧留白仍可切换页签。
+#[gpui::test]
+fn settings_navigation_keeps_full_row_targets_and_names(cx: &mut TestAppContext) {
+    use imageclient::core::SettingsTab;
+
+    let mut ui = Ui::new(cx, |_| {});
+    ui.click("nav-settings");
+    ui.cx.simulate_accessibility_activation();
+    ui.draw();
+    let tree: Value =
+        serde_json::from_str(&ui.cx.update(|w, _| w.debug_a11y_tree_json().unwrap())).unwrap();
+    for (id, name, tab) in [
+        ("settings-assistants", "助手", SettingsTab::Assistants),
+        ("settings-providers", "供应商", SettingsTab::Providers),
+        ("settings-title", "话题标题", SettingsTab::Title),
+        ("settings-preferences", "偏好设置", SettingsTab::Preferences),
+    ] {
+        assert!(
+            tree["nodes"].as_object().unwrap().values().any(|node| {
+                let a = &node["aria"];
+                a["role"] == "Button" && a["label"] == name
+            }),
+            "{name}"
+        );
+        let row = ui.bounds(id);
+        assert!(row.size.width >= px(126.));
+        let edge = if matches!(tab, SettingsTab::Assistants | SettingsTab::Title) {
+            row.left() + px(4.)
+        } else {
+            row.right() - px(4.)
+        };
+        ui.cx
+            .simulate_click(point(edge, row.center().y), Default::default());
+        ui.draw();
+        assert_eq!(ui.read(|c| c.settings_tab), tab);
+        assert_eq!(ui.bounds(id), row);
+    }
+}
+
 // AC-006 / BN-004：保存匹配结果，取消第二次修改；助手独立分组与保护。
 #[gpui::test]
 fn settings_provider_model_filter_assistant(cx: &mut TestAppContext) {

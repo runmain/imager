@@ -187,6 +187,7 @@ Right Pane: flex().flex_col().size_full().min_h_0()
 1. **字体与字号**：
    - 保留 `src/fonts.rs::chinese_families()`（基于 `fontique` 在后台线程枚举本机支持中文的字体族，已通过既有单测）；
    - 在 GPUI 主题中将 `font_family` 设为所选字体（`None` 时走 macOS 系统默认无衬线字体，由 CoreText 原生处理中文回退与真粗体），`font_size`（12–18pt）同步驱动全局正文字号、标题、小字与 Markdown 排版比例。
+   - 设置二级导航（[AC-010、BN-009](proposal.md)）：由 GPUI 按当前字体和字号测量全部标签，不按字数估宽。整行按钮居中放置等宽、左对齐的文本列，宽度不超过按钮内容区。保留原按钮状态、点击逻辑与完整可访问名称。
 2. **图片预览与剪贴板**：
    - 缩略图与原图使用独立后台线程解码（避免阻塞 UI 线程）并转为 GPUI `RenderImage` 缓存；
    - 预览弹窗实现 `scale`（0.1–16.0）、`offset`（鼠标拖拽平移）、滚轮限幅缩放、双击复原 1.0、`Esc` / 点击遮罩 / 左上角关闭；

@@ -9,7 +9,7 @@ use crate::{
 };
 use gpui::{AnyElement, Div, Entity, Focusable, ScrollHandle, Window, div, prelude::*, px};
 use gpui_component::{
-    Disableable, FocusTrapElement, IconName, Selectable, Sizable,
+    ActiveTheme, Disableable, FocusTrapElement, IconName, Selectable, Sizable,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
@@ -44,12 +44,15 @@ const TABS: [(SettingsTab, &str, &str); 4] = [
     (SettingsTab::Assistants, "settings-assistants", "助手"),
 ];
 
-fn button(id: &'static str, label: impl Into<gpui::SharedString>) -> Button {
+fn control_button(id: &'static str) -> Button {
     Button::new(id)
         .debug_selector(move || id.into())
         .h(px(CONTROL_HEIGHT))
         .rounded(px(CONTROL_RADIUS))
-        .label(label)
+}
+
+fn button(id: &'static str, label: impl Into<gpui::SharedString>) -> Button {
+    control_button(id).label(label)
 }
 
 fn dropdown_button(
@@ -352,6 +355,23 @@ fn sync_editors(v: &mut ImagerView, w: &mut Window, cx: &mut Context<ImagerView>
 pub fn render(v: &mut ImagerView, window: &mut Window, cx: &mut Context<ImagerView>) -> AnyElement {
     sync_editors(v, window, cx);
     let tab = v.core.settings_tab;
+    // 沿用按钮的小字号；按实际字形排版宽度共用一列，避免按字数估算。
+    let label_size = cx.theme().font_size * 0.875;
+    let style = gpui::TextStyle {
+        font_family: cx.theme().font_family.clone(),
+        font_weight: gpui::FontWeight::MEDIUM,
+        ..Default::default()
+    };
+    let label_width = TABS
+        .iter()
+        .map(|&(_, _, label)| {
+            window
+                .text_system()
+                .shape_line(label.into(), label_size, &[style.to_run(label.len())], None)
+                .width
+        })
+        .fold(px(0.), gpui::Pixels::max)
+        .ceil();
     let nav = column()
         .flex_none()
         .w(px(148.))
@@ -363,10 +383,23 @@ pub fn render(v: &mut ImagerView, window: &mut Window, cx: &mut Context<ImagerVi
         .border_r_1()
         .border_color(color(BORDER))
         .children(TABS.into_iter().map(|(target, id, label)| {
-            button(id, label)
+            control_button(id)
                 .ghost()
                 .w_full()
                 .selected(tab == target)
+                .accessibility_label(label)
+                .child(
+                    div()
+                        .debug_selector(move || format!("{id}-label"))
+                        .w(label_width)
+                        .max_w_full()
+                        .min_w_0()
+                        .text_size(label_size)
+                        .font_weight(style.font_weight)
+                        .text_left()
+                        .truncate()
+                        .child(label),
+                )
                 .on_click(cx.listener(move |v, _, _, cx| {
                     v.core.settings_tab = target;
                     cx.notify();
@@ -1526,6 +1559,37 @@ mod tests {
         system
             .get_font_for_id(system.resolve_font(&gpui::font(SYSTEM_FONT)))
             .map_or_else(|| SYSTEM_FONT.into(), |font| font.family)
+    }
+
+    // gpui-migration-and-groups AC-010 / BN-009：更改字号时整列重新居中，短标签不能单独居中。
+    #[gpui::test]
+    fn navigation_labels_share_one_centered_column(cx: &mut TestAppContext) {
+        let (_dir, view, mut cx) = fixture(cx);
+        let mut previous_width = px(0.);
+        for size in UI_FONT_SIZE_MIN..=UI_FONT_SIZE_MAX {
+            view.update(&mut cx, |v, cx| {
+                v.core.set_font_size(size);
+                cx.notify();
+            });
+            settle(&mut cx);
+            let column = cx.debug_bounds("settings-preferences-label").unwrap();
+            assert!(column.size.width > previous_width);
+            previous_width = column.size.width;
+            for ((_, id, _), selector) in TABS.into_iter().zip([
+                "settings-preferences-label",
+                "settings-title-label",
+                "settings-providers-label",
+                "settings-assistants-label",
+            ]) {
+                let row = cx.debug_bounds(id).unwrap();
+                let label = cx.debug_bounds(selector).unwrap();
+                assert_eq!(row.size.height, px(32.));
+                assert_eq!(label.left(), column.left(), "{id} at {size}pt");
+                assert!(label.right() <= column.right() && column.right() < row.right());
+                assert!((column.center().x - row.center().x).abs() <= px(2.));
+                assert!((label.center().y - row.center().y).abs() <= px(2.));
+            }
+        }
     }
 
     #[gpui::test]

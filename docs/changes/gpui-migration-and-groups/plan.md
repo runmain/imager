@@ -5,8 +5,8 @@
   - Proposal：[proposal.md](./proposal.md)
   - Design：[design.md](./design.md)
   - Spec：[spec.md](./spec.md)
-- **当前阶段**：`多级分组增量（§9）；§8 为此前界面验收记录`
-- **执行状态**：`进行中（§9 前端接入与双验）`
+- **当前阶段**：`设置二级导航对齐（§10）及全量端到端复核`
+- **执行状态**：`执行已完成`
 - **交付状态**：`待人工验收`
 - **协同编排**：
   - 主控（Gemini）：架构把关、接口锁定、并行调度、Diff 审查与最终合流
@@ -180,3 +180,16 @@
 - **AC-006 原生窗口**：[渲染报告](../../evidence/gpui-migration-and-groups/tree-v4/report.html) · [JSON](../../evidence/gpui-migration-and-groups/tree-v4/report.json) · [哈希](../../evidence/gpui-migration-and-groups/tree-v4/SHA256SUMS)。用隔离库及相同源码的 ImagerView + Root 导出 8 张 Metal 帧（native.log），核对生图 1280×820/14px、聊天 900×600/18px 的创建、整组移动、父组提示及话题目标和叶子确认；长名截断、滚动区域与底部操作区分离。不是签名包截图。其他平台 not_evaluated。本次未取得前端原实施方对最后写入的独立自测记录。
 - **签名包交互已阻塞**：两次窗口定位预检后，分别用右键、菜单按钮、辅助功能按名称触发，3 次均未写入第 10 组，已停止（first-create.log、second-create.log、signed-ui.log）。最后一轮 AX 返回按钮操作成功，但应用失焦，未见名称输入框及保存按钮，临时驱动对“名称”的宽泛匹配误中“长名称”分组；不能据此证明已提交写入。仅在三份失败测试库的副本中用本项目 Db 创建同名子组，两页各 3/3，重开均从 9 组变为 10 组，父 ID 为 3（sqlite-check.o2VujY/probe.log）。原始库字节不变。
 - **恢复入口**：人工验收人用专用隔离库启动 package/dist/Imager.app，在两页分别用「…」新建子组并重开核对，确认父组提示、移动至顶层、移走全部子组后的叶子确认及成员回归 default，按 AC-008、009 / BN-007、008 留存操作与库记录。自动化复验先按角色和名称精确定位并确认窗口焦点。部署或回退遵循 §9 的匹配库备份约束。
+
+## 10. 设置二级导航对齐（2026-12-16，执行已完成，待人工验收）
+
+[Proposal §7](proposal.md) AC-010 / BN-009 · [Spec §1.4](spec.md) · [Design §3.4](design.md)。基线 38ef609。macOS 26.7.3 x86_64、Rust 1.100.0、GPUI Root、专用临时库，无外部服务或账号。
+
+1. 先用 GPUI 布局测试和原生渲染复现短标签偏移；仅修改设置导航的文字布局。运行 `cargo test --locked --offline --lib gpui_ui::settings_page::tests` 和 `cargo test --locked --offline --test ui_e2e settings_`，检查列宽随字号变化、行内居中、可访问名称和整行切换。
+2. 在 1280×820 与 900×600 核验 12、13、18pt 原生窗口帧：四项左边缘、最长项水平中心、各行垂直中心偏差 ≤2px，选中背景不变，无截断。证据放在 `docs/evidence/gpui-migration-and-groups/settings-nav/`，运行记录在 `target/ui-polish/settings-nav/`。通过 `cargo fmt --check`、`cargo clippy --locked --offline --all-targets -- -D warnings`、`git diff --check` 后交用户对照截图验收。
+3. A 不可行时按用户授权用 B；缺权限、越界、需新决策或连续三轮无进展时停止。回退仅撤销本节相关差异。
+
+- **Red**：`python3 target/ui-polish/settings-nav/verify.py before` 在两种窗口各 12、13、14、18pt 均失败，四项字首相差 11、12、12、15px（red-native.log，原生 Metal 帧）。整行点击和名称基线通过（baseline-e2e.log）。布局测试首轮选择器生命周期错误，修正后原按钮缺少独立文本定位，均不作为行为 Red。
+- **Green**：按 A 在 `settings_page.rs` 中测量全部标签并共用居中列。上述模块 9/9、设置 E2E 2/2 通过，覆盖 12–18pt 七档、四项可访问名称和按钮边缘点击（settings.log、e2e.log、verified.sha256）。格式、Clippy、差异检查通过。
+- **AC-010、BN-009**：`python3 target/ui-polish/settings-nav/verify.py after` 验证 [8 帧原生窗口报告](../../evidence/gpui-migration-and-groups/settings-nav/report.html)（[JSON](../../evidence/gpui-migration-and-groups/settings-nav/report.json) · [哈希](../../evidence/gpui-migration-and-groups/settings-nav/SHA256SUMS)）。字首相差 0–1px，水平、垂直中心误差均 ≤1px，字宽和按钮外缘背景未变。仅在隔离副本将“助手”替换为“助手与提示词管理”，13pt 时整列起点从 114 移至 92px，18pt 超宽时单行省略；四档右侧表单像素均不变（verify-length.py、future-report.json）。本次使用 ImagerView + Root 和独立库，其他平台 not_evaluated。
+- **2026-12-23 全量复核**：在当前工作区完整复跑 `cargo test`（147 项全通过：库 84、`api_mock` 19、`repo` 24、`ui_e2e` 20，0 失败 0 忽略；`macos_text` 主线程目标退出 0）、`cargo clippy --all-targets -- -D warnings`（0 警告）、`cargo fmt --check`、`git diff --check`、`./build.sh` 与 `codesign --verify --deep --strict --verbose=2 dist/Imager.app` 全部通过；使用隔离临时库实机启动签名包 `dist/Imager.app` 捕获 `1280×852` 窗口并逐张核验 `settings-nav`、`tree-v4` 与 `ui-polish` 截图，未发现新增缺陷。
