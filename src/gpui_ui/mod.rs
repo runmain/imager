@@ -13,15 +13,15 @@ pub mod viewer;
 
 use crate::core::{AppCore, Page};
 pub use crate::core::{Confirm, RenameTarget, TitleFor};
-use crate::db::Db;
+use crate::db::{CmdQBehavior, Db, ThemePreference};
 use async_channel::{Receiver, Sender};
 use composer::{Composer, ComposerScope};
 use gpui::{
-    App, Bounds, ClipboardItem, Entity, FocusHandle, Window, WindowBounds, WindowOptions, div,
-    prelude::*, px, size,
+    App, Bounds, ClipboardItem, Entity, FocusHandle, KeyDownEvent, Window, WindowAppearance,
+    WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 use gpui_component::{ActiveTheme, Icon, IconName};
-pub use modals::{CreateGroupModal, MoveGroupModal, RenameModal, ToastState};
+pub use modals::{CreateGroupModal, MoveGroupModal, RenameModal, SearchModal, ToastState};
 pub use sidebar_groups::{GroupScope, MoveTarget};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -53,16 +53,18 @@ pub struct ImagerView {
     pub create_group: Option<CreateGroupModal>,
     pub move_group: Option<MoveGroupModal>,
     pub rename_input: Option<RenameModal>,
+    pub search_modal: Option<SearchModal>,
     pub viewer: Option<viewer::ViewerState>,
     pub image_state: image_page::ImagePageState,
     pub chat_state: chat_page::ChatPageState,
     pub settings_state: settings_page::SettingsPageState,
     pub toast: Option<ToastState>,
+    pub(super) root_focus: FocusHandle,
     pub(super) modal_focus: FocusHandle,
     pub(super) previous_focus: Option<FocusHandle>,
     launch_path: fn(&Path) -> std::io::Result<()>,
     toast_generation: u64,
-    applied_theme: (Option<String>, u8),
+    applied_theme: (Option<String>, u8, ThemePreference, WindowAppearance),
     #[cfg(target_os = "macos")]
     tray: Option<crate::tray::Tray>,
 }
@@ -81,10 +83,16 @@ impl ImagerView {
         if core.settings.ui_font.is_some() && resolved.is_none() {
             core.report("已保存的界面字体不可用，已使用系统默认字体");
         }
-        theme::apply_theme(cx, resolved.as_deref(), core.settings.ui_font_size);
+        let mode = theme::resolve_theme_mode(core.settings.ui_theme, window.appearance());
+        theme::apply_theme_with_mode(cx, resolved.as_deref(), core.settings.ui_font_size, mode);
         let image_composer = Composer::create(ComposerScope::Image, &core, window, cx);
         let chat_composer = Composer::create(ComposerScope::Chat, &core, window, cx);
-        let applied_theme = (core.settings.ui_font.clone(), core.settings.ui_font_size);
+        let applied_theme = (
+            core.settings.ui_font.clone(),
+            core.settings.ui_font_size,
+            core.settings.ui_theme,
+            window.appearance(),
+        );
         cx.spawn_in(window, async move |view, cx| {
             while receiver.recv().await.is_ok() {
                 let result = cx.update(|window, cx| {
@@ -107,6 +115,7 @@ impl ImagerView {
             create_group: None,
             move_group: None,
             rename_input: None,
+            search_modal: None,
             viewer: None,
             image_state: Default::default(),
             chat_state: Default::default(),
@@ -114,6 +123,7 @@ impl ImagerView {
             toast: None,
             launch_path: launch_directory,
             toast_generation: 0,
+            root_focus: cx.focus_handle(),
             modal_focus: cx.focus_handle(),
             previous_focus: None,
             applied_theme,
@@ -133,7 +143,14 @@ impl ImagerView {
 
     pub fn sync_theme(&self, cx: &mut App) {
         let font = Self::resolve_ui_font(self.core.settings.ui_font.as_deref(), cx);
-        theme::apply_theme(cx, font.as_deref(), self.core.settings.ui_font_size);
+        let mode = theme::resolve_theme_mode(self.core.settings.ui_theme, self.applied_theme.3);
+        theme::apply_theme_with_mode(cx, font.as_deref(), self.core.settings.ui_font_size, mode);
+    }
+
+    pub fn sync_theme_with_window(&self, window: &Window, cx: &mut App) {
+        let font = Self::resolve_ui_font(self.core.settings.ui_font.as_deref(), cx);
+        let mode = theme::resolve_theme_mode(self.core.settings.ui_theme, window.appearance());
+        theme::apply_theme_with_mode(cx, font.as_deref(), self.core.settings.ui_font_size, mode);
     }
 
     pub fn show_toast(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
@@ -201,6 +218,7 @@ impl ImagerView {
     ) {
         if let Some(image) = self.viewer.take().and_then(|viewer| viewer.image)
             && !self.image_state.contains_image(&image)
+            && !self.chat_state.contains_image(&image)
         {
             cx.drop_image(image, window);
         }
@@ -267,10 +285,12 @@ impl Render for ImagerView {
         let current_theme = (
             self.core.settings.ui_font.clone(),
             self.core.settings.ui_font_size,
+            self.core.settings.ui_theme,
+            window.appearance(),
         );
         if self.applied_theme != current_theme {
-            self.sync_theme(cx);
             self.applied_theme = current_theme;
+            self.sync_theme_with_window(window, cx);
         }
         self.sync_composers(window, cx);
         let nav = div()
@@ -281,9 +301,9 @@ impl Render for ImagerView {
             .h_full()
             .p(px(6.))
             .gap(px(6.))
-            .bg(color(PANEL_BG))
+            .bg(surface(PANEL_BG, cx))
             .border_r_1()
-            .border_color(color(BORDER))
+            .border_color(surface(BORDER, cx))
             .children(
                 [
                     (Page::Chat, IconName::Palette, "生图", "nav-image"),
@@ -309,10 +329,14 @@ impl Render for ImagerView {
                         .aria_label(label)
                         .tab_stop(true)
                         .focusable()
-                        .text_color(color(if active { ACCENT } else { MUTED }))
+                        .text_color(if active {
+                            color(ACCENT)
+                        } else {
+                            surface(MUTED, cx)
+                        })
                         .text_size(px(12.))
-                        .when(active, |d| d.bg(color(ACCENT_BG)))
-                        .hover(|d| d.bg(color(ACCENT_BG)))
+                        .when(active, |d| d.bg(surface(ACCENT_BG, cx)))
+                        .hover(|d| d.bg(surface(ACCENT_BG, cx)))
                         .on_click(cx.listener(move |view, _, _, cx| view.navigate(page, cx)))
                         .on_key_down(cx.listener(move |view, e: &gpui::KeyDownEvent, _, cx| {
                             if e.keystroke.key == "enter" || e.keystroke.key == "space" {
@@ -322,6 +346,29 @@ impl Render for ImagerView {
                         .child(Icon::new(icon).size(px(22.)))
                         .child(label)
                 }),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("nav-search")
+                    .debug_selector(|| "nav-search".into())
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .h(px(52.))
+                    .w_full()
+                    .rounded(px(10.))
+                    .gap(px(2.))
+                    .cursor_pointer()
+                    .role(gpui::Role::Button)
+                    .aria_label("全局搜索")
+                    .text_color(surface(MUTED, cx))
+                    .text_size(px(11.))
+                    .hover(|d| d.bg(surface(ACCENT_BG, cx)))
+                    .on_click(cx.listener(|view, _, window, cx| view.open_search(window, cx)))
+                    .child(Icon::new(IconName::Search).size(px(18.)))
+                    .child("搜索"),
             );
         let banner = self.core.banner.clone().map(|text| {
             div()
@@ -336,6 +383,7 @@ impl Render for ImagerView {
                 .child(
                     div()
                         .id("banner-message")
+                        .debug_selector(|| "banner-message".into())
                         .flex_1()
                         .min_w_0()
                         .max_h(px(80.))
@@ -360,16 +408,142 @@ impl Render for ImagerView {
         let settings_modals = settings_page::render_modals(self, window, cx);
         let viewer = viewer::render(self, window, cx);
         let toast = modals::render_toast(self);
+        if window.focused(cx).is_none() && !self.has_modal() && self.viewer.is_none() {
+            self.root_focus.focus(window, cx);
+        }
         div()
             .id("imager")
+            .track_focus(&self.root_focus)
             .relative()
             .size_full()
             .flex()
             .overflow_hidden()
-            .bg(color(CHAT_BG))
+            .bg(surface(CHAT_BG, cx))
             .font_family(cx.theme().font_family.clone())
             .text_size(cx.theme().font_size)
-            .text_color(color(TEXT))
+            .text_color(surface(TEXT, cx))
+            .capture_key_down(cx.listener(|view, e: &KeyDownEvent, window, cx| {
+                let cmd = e.keystroke.modifiers.platform || e.keystroke.modifiers.control;
+                if cmd && e.keystroke.key == "q" {
+                    match view.core.settings.cmd_q_behavior {
+                        CmdQBehavior::Quit => cx.quit(),
+                        CmdQBehavior::HideToTray => {
+                            #[cfg(target_os = "macos")]
+                            {
+                                if view.tray.is_some()
+                                    && try_hide_to_tray(window, || {
+                                        crate::tray::set_dock_visible(false)
+                                    })
+                                {
+                                    // 已隐藏至菜单栏
+                                } else if view.tray.is_none() {
+                                    cx.quit();
+                                }
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                cx.quit();
+                            }
+                        }
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                if cmd && e.keystroke.key == "w" && !view.has_modal() && view.viewer.is_none() {
+                    match view.core.page {
+                        Page::Chat if view.core.current_topic.is_some() => {
+                            view.core.select_topic(None);
+                            view.sync_composers(window, cx);
+                            cx.notify();
+                        }
+                        Page::Talk if view.core.current_conversation.is_some() => {
+                            view.core.select_conversation(None);
+                            view.sync_composers(window, cx);
+                            cx.notify();
+                        }
+                        _ => {}
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                if cmd && e.keystroke.key == "," && view.viewer.is_none() {
+                    if view.has_modal() {
+                        view.cancel_modal(window, cx);
+                    }
+                    view.navigate(Page::Settings, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if cmd && e.keystroke.key == "k" && view.viewer.is_none() {
+                    if view.search_modal.is_some() {
+                        view.cancel_modal(window, cx);
+                    } else {
+                        view.open_search(window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                if e.keystroke.key == "escape" && view.has_modal() {
+                    view.cancel_modal(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if !cmd || view.has_modal() || view.viewer.is_some() {
+                    return;
+                }
+                match e.keystroke.key.as_str() {
+                    "1" => {
+                        view.navigate(Page::Chat, cx);
+                        cx.stop_propagation();
+                    }
+                    "2" => {
+                        view.navigate(Page::Talk, cx);
+                        cx.stop_propagation();
+                    }
+                    "3" => {
+                        view.navigate(Page::Settings, cx);
+                        cx.stop_propagation();
+                    }
+                    "n" => {
+                        match view.core.page {
+                            Page::Chat => {
+                                view.core.new_topic();
+                                view.sync_composers(window, cx);
+                                cx.notify();
+                            }
+                            Page::Talk => {
+                                if view.core.talk_assistant.is_none()
+                                    && let Some(first) = view.core.assistants.first().map(|a| a.id)
+                                {
+                                    view.core.select_assistant(Some(first));
+                                }
+                                if view.core.talk_assistant.is_some() {
+                                    view.core.talk_tab = crate::core::TalkTab::Conversations;
+                                    view.core.new_conversation();
+                                }
+                                view.sync_composers(window, cx);
+                                cx.notify();
+                            }
+                            Page::Settings => {
+                                view.core.page = Page::Talk;
+                                if view.core.talk_assistant.is_none()
+                                    && let Some(first) = view.core.assistants.first().map(|a| a.id)
+                                {
+                                    view.core.select_assistant(Some(first));
+                                }
+                                if view.core.talk_assistant.is_some() {
+                                    view.core.talk_tab = crate::core::TalkTab::Conversations;
+                                    view.core.new_conversation();
+                                }
+                                view.sync_composers(window, cx);
+                                cx.notify();
+                            }
+                        }
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
             .child(nav)
             .child(
                 div()
@@ -403,7 +577,10 @@ fn launch_directory(path: &Path) -> std::io::Result<()> {
 }
 
 // Only embed the few Lucide symbols missing from the component's default set.
-gpui_kit_assets::icon_assets!(ExtraIcons, [Code, FolderPlus, SquarePen, RotateCcw]);
+gpui_kit_assets::icon_assets!(
+    ExtraIcons,
+    [Code, FolderPlus, SquarePen, RotateCcw, GitFork]
+);
 struct ImagerAssets;
 impl gpui::AssetSource for ImagerAssets {
     fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {

@@ -1,15 +1,15 @@
 //! 生图工作区。选择、请求和草稿归 Core，编辑器与当前话题的缩略图归页面。
 use super::{GroupScope, ImagerView, sidebar_groups, theme::*};
-use crate::core::{AppCore, Page, SIZES, SettingsTab};
-use crate::db::{ImageRecord, Message, Role, Status};
+use crate::core::{Page, SIZES, SettingsTab};
+use crate::db::{ImageMode, ImageRecord, Message, Role, Status};
 use gpui::{
-    AnyElement, Div, Entity, RenderImage, ScrollHandle, SharedString, Window, div, img, prelude::*,
-    px, relative,
+    AnyElement, Div, Entity, Focusable, RenderImage, ScrollHandle, SharedString, Window, div, img,
+    prelude::*, px, relative,
 };
 use gpui_component::{
     Disableable, IconName, IndexPath, Selectable, Sizable,
     button::{Button, ButtonVariants},
-    input::{Enter, Input, InputEvent, InputState},
+    input::{Enter, Input, InputEvent, InputState, Textarea, TextareaState},
     select::{Select, SelectEvent, SelectItem, SelectState},
     spinner::Spinner,
     tooltip::Tooltip,
@@ -52,6 +52,7 @@ pub struct ImagePageState {
     pub width_input: Option<Entity<InputState>>,
     pub height_input: Option<Entity<InputState>>,
     pub size_revision: Option<(String, String)>,
+    pub editing_message: Option<(i64, Entity<TextareaState>)>,
     model_choices: Vec<ModelChoice>,
     model_select: Option<Entity<SelectState<Vec<ModelChoice>>>>,
     topic: Option<i64>,
@@ -70,6 +71,7 @@ pub fn render(
         state.topic = view.core.current_topic;
         state.size_revision = None;
         state.last_message = None;
+        state.editing_message = None;
         let preview = view
             .viewer
             .as_ref()
@@ -82,6 +84,15 @@ pub fn render(
             }
         }
         state.reduced.clear();
+    }
+    if view.core.image_mode != ImageMode::Generate {
+        for r in view
+            .core
+            .topic_references_draft
+            .references(view.core.current_topic)
+        {
+            state.request_thumbnail(&r.local_path, cx);
+        }
     }
     div()
         .flex_1()
@@ -97,36 +108,11 @@ pub fn render(
                 .flex()
                 .flex_col()
                 .child(options(view, window, cx))
+                .child(mode_bar(view, cx))
                 .child(messages(view, cx))
                 .child(view.render_image_composer(window, cx)),
         )
         .into_any_element()
-}
-
-fn save_selection(core: &mut AppCore) {
-    // 新话题尚无 ID 时，Core 会在首次发送时连同请求保存选择。
-    let (Some(id), Some((provider, model))) = (core.current_topic, &core.chat_model) else {
-        return;
-    };
-    let Some(topic) = core.topics.iter_mut().find(|t| t.id == id) else {
-        return;
-    };
-    if topic.last_provider_id == Some(*provider)
-        && topic.last_model_id.as_ref() == Some(model)
-        && topic.last_size.as_ref() == Some(&core.chat_size)
-    {
-        return;
-    }
-    if let Err(err) = core
-        .db
-        .set_topic_selection(id, *provider, model, &core.chat_size)
-    {
-        return core.report(err);
-    }
-    // select_topic 直接读取内存中的 Topic。同步更新，切换回来无需再查整张表。
-    topic.last_provider_id = Some(*provider);
-    topic.last_model_id = Some(model.clone());
-    topic.last_size = Some(core.chat_size.clone());
 }
 
 fn model_picker(
@@ -182,8 +168,7 @@ fn model_picker(
                     && v.image_state.topic == v.core.current_topic
                     && v.core.page == Page::Chat
                 {
-                    v.core.chat_model = Some(key.clone());
-                    save_selection(&mut v.core);
+                    v.core.set_image_model(key.clone());
                     cx.notify();
                 }
             },
@@ -267,7 +252,6 @@ fn dimension_input(
                 value.to_string()
             };
             core.apply_custom_size();
-            save_selection(core);
             // 编辑时只夹紧领域值，保留尚未输完的首位数字；回车或失焦再规范化显示。
             v.image_state.size_revision =
                 Some((core.custom_width.clone(), core.custom_height.clone()));
@@ -311,10 +295,8 @@ fn options(view: &mut ImagerView, window: &mut Window, cx: &mut Context<ImagerVi
             .w(px(82.))
             .text_size(px(12.))
             .on_click(cx.listener(move |v, _, _, cx| {
-                v.core.chat_size = size.into();
-                v.core.sync_custom_size_from_chat_size();
+                v.core.set_image_size(size.into());
                 v.image_state.size_revision = None;
-                save_selection(&mut v.core);
                 cx.notify();
             }))
     }));
@@ -360,6 +342,135 @@ fn options(view: &mut ImagerView, window: &mut Window, cx: &mut Context<ImagerVi
                 .child(div().text_color(color(MUTED)).child("×"))
                 .child(dimension(h, "custom-height", "自定义高度")),
         )
+}
+
+const ASPECT_PRESETS: &[(&str, &str, &str)] = &[
+    ("ratio-1-1", "1:1", "1024x1024"),
+    ("ratio-16-9", "16:9", "1792x1024"),
+    ("ratio-9-16", "9:16", "1024x1792"),
+    ("ratio-3-2", "3:2", "1536x1024"),
+    ("ratio-2-3", "2:3", "1024x1536"),
+];
+
+fn mode_bar(view: &ImagerView, cx: &mut Context<ImagerView>) -> Div {
+    let mode = view.core.image_mode;
+    let count = view.core.image_count;
+    let mode_switch = segmented_track().children(ImageMode::ALL.into_iter().map(|m| {
+        let id = match m {
+            ImageMode::Generate => "image-mode-generate",
+            ImageMode::Edit => "image-mode-edit",
+            ImageMode::Chat => "image-mode-chat",
+        };
+        segment(id, m.label(), mode == m)
+            .w(px(54.))
+            .on_click(cx.listener(move |v, _, _, cx| {
+                v.core.set_image_mode(m);
+                cx.notify();
+            }))
+    }));
+    let mut bar = div()
+        .debug_selector(|| "image-mode-bar".into())
+        .flex_none()
+        .flex()
+        .w_full()
+        .h(px(38.))
+        .items_center()
+        .gap(px(10.))
+        .px(px(16.))
+        .bg(surface(PANEL_BG, cx))
+        .border_b_1()
+        .border_color(surface(BORDER_LIGHT, cx))
+        .child(mode_switch);
+
+    if mode != ImageMode::Chat {
+        let ratios = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .children(ASPECT_PRESETS.iter().map(|&(id, label, dim)| {
+                let selected = view.core.chat_size == dim;
+                Button::new(id)
+                    .debug_selector(move || id.into())
+                    .label(label)
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .ghost()
+                    .selected(selected)
+                    .when(selected, |b| {
+                        b.bg(color(ACCENT_BG)).text_color(color(ACCENT_HOVER))
+                    })
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.core.set_image_size(dim.into());
+                        v.image_state.size_revision = None;
+                        cx.notify();
+                    }))
+            }));
+        let counts = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(color(MUTED))
+                    .child("张数"),
+            )
+            .children((1u8..=4u8).map(|n| {
+                let id: &'static str = match n {
+                    1 => "image-count-1",
+                    2 => "image-count-2",
+                    3 => "image-count-3",
+                    _ => "image-count-4",
+                };
+                Button::new(id)
+                    .debug_selector(move || id.into())
+                    .label(format!("{n}"))
+                    .h(px(24.))
+                    .w(px(26.))
+                    .px_0()
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .ghost()
+                    .selected(count == n)
+                    .when(count == n, |b| {
+                        b.bg(color(ACCENT_BG)).text_color(color(ACCENT_HOVER))
+                    })
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.core.set_image_count(n);
+                        cx.notify();
+                    }))
+            }));
+        bar = bar.child(ratios).child(div().flex_1()).child(counts);
+    } else {
+        bar = bar.child(div().flex_1());
+    }
+    let carrying = view.core.image_carry_context;
+    bar = bar.child(
+        Button::new("image-carry-context")
+            .debug_selector(|| "image-carry-context".into())
+            .label(if carrying {
+                "续聊：开"
+            } else {
+                "续聊：关"
+            })
+            .h(px(24.))
+            .px(px(8.))
+            .rounded(px(6.))
+            .text_size(px(12.))
+            .ghost()
+            .selected(carrying)
+            .when(carrying, |b| {
+                b.bg(surface(ACCENT_BG, cx)).text_color(color(ACCENT_HOVER))
+            })
+            .tooltip("开启后可沿用成功轮次的要求和上图；关闭后只发送本次输入")
+            .on_click(cx.listener(|v, _, _, cx| {
+                v.core.set_image_carry_context(!v.core.image_carry_context);
+                cx.notify();
+            })),
+    );
+    bar
 }
 
 /// GPUI 的 RenderImage 使用 BGRA，缩略图和预览共用后台解码逻辑。
@@ -470,6 +581,7 @@ fn messages(view: &mut ImagerView, cx: &mut Context<ImagerView>) -> AnyElement {
         state.message_scroll.scroll_to_bottom();
     }
     state.last_message = last;
+    let editing = state.editing_message.clone();
     div()
         .id("image-messages")
         .debug_selector(|| "image-messages".into())
@@ -496,32 +608,155 @@ fn messages(view: &mut ImagerView, cx: &mut Context<ImagerView>) -> AnyElement {
                 .flex_col()
                 .gap(px(6.));
             match m.role {
-                Role::User => row
-                    .items_end()
-                    .child(meta(format!(
-                        "{} · {} · {}",
+                Role::User => {
+                    let msg_id = m.id;
+                    let mut user_row = row.items_end().child(meta(format!(
+                        "{} · {} · {} · {}",
+                        m.mode.label(),
                         m.model_id.as_deref().unwrap_or("—"),
                         m.size.as_deref().unwrap_or("—"),
                         m.created_at
-                    )))
-                    .child(
-                        div()
-                            .max_w(relative(0.75))
-                            .min_w_0()
-                            .rounded(px(CARD_RADIUS))
-                            .bg(color(USER_BUBBLE))
-                            .px(px(14.))
-                            .py(px(10.))
-                            .child(m.content.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(4.))
-                            .child(copy_button(m.id, false, cx))
-                            .child(retry_button(m.id, false, busy, cx)),
-                    )
-                    .into_any_element(),
+                    )));
+                    if !m.references.is_empty() {
+                        user_row = user_row.child(
+                            div()
+                                .max_w(relative(0.75))
+                                .flex()
+                                .flex_wrap()
+                                .justify_end()
+                                .gap(px(6.))
+                                .children(m.references.iter().enumerate().map(|(idx, r)| {
+                                    let tag = if r.role == "mask" {
+                                        "蒙版"
+                                    } else {
+                                        "参考图"
+                                    };
+                                    div()
+                                        .id(("image-msg-ref", idx))
+                                        .debug_selector(|| "image-msg-ref".into())
+                                        .px(px(8.))
+                                        .py(px(4.))
+                                        .rounded(px(6.))
+                                        .bg(surface(PANEL_BG, cx))
+                                        .border_1()
+                                        .border_color(surface(BORDER, cx))
+                                        .text_size(px(12.))
+                                        .child(format!("{tag}：{}", r.filename))
+                                })),
+                        );
+                    }
+                    if let Some((_, editor)) = editing.as_ref().filter(|(eid, _)| *eid == msg_id) {
+                        let editor_save = editor.clone();
+                        user_row
+                            .child(
+                                div()
+                                    .w(relative(0.75))
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .p(px(12.))
+                                    .bg(surface(CHAT_BG, cx))
+                                    .border_1()
+                                    .border_color(color(ACCENT))
+                                    .rounded(px(CARD_RADIUS))
+                                    .child(
+                                        div().debug_selector(|| "image-edit-input".into()).child(
+                                            Textarea::new(editor)
+                                                .aria_label("编辑提示词")
+                                                .w_full()
+                                                .min_h(px(72.)),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_end()
+                                            .gap(px(8.))
+                                            .child(
+                                                Button::new("image-edit-cancel")
+                                                    .debug_selector(|| "image-edit-cancel".into())
+                                                    .label("取消")
+                                                    .small()
+                                                    .ghost()
+                                                    .on_click(cx.listener(|v, _, _, cx| {
+                                                        v.image_state.editing_message = None;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("image-edit-save")
+                                                    .debug_selector(|| "image-edit-save".into())
+                                                    .label("保存并重试")
+                                                    .small()
+                                                    .primary()
+                                                    .disabled(busy)
+                                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                                        let text = editor_save
+                                                            .read(cx)
+                                                            .value()
+                                                            .to_string();
+                                                        if text.trim().is_empty() {
+                                                            v.core.report("请输入图片描述");
+                                                            cx.notify();
+                                                            return;
+                                                        }
+                                                        v.image_state.editing_message = None;
+                                                        v.core.edit_and_retry_image(msg_id, text);
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .into_any_element()
+                    } else {
+                        let initial_text = m.content.clone();
+                        user_row
+                            .child(
+                                div()
+                                    .max_w(relative(0.75))
+                                    .min_w_0()
+                                    .rounded(px(CARD_RADIUS))
+                                    .bg(surface(USER_BUBBLE, cx))
+                                    .px(px(14.))
+                                    .py(px(10.))
+                                    .child(m.content.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.))
+                                    .child(
+                                        icon_button(
+                                            ("edit-image-msg", msg_id as u64),
+                                            gpui_kit_assets::IconName::SquarePen,
+                                            "编辑并重试",
+                                            cx,
+                                        )
+                                        .debug_selector(move || format!("image-edit-{msg_id}"))
+                                        .disabled(busy)
+                                        .on_click(
+                                            cx.listener(move |v, _, window, cx| {
+                                                let initial = initial_text.clone();
+                                                let editor = cx.new(|cx| {
+                                                    TextareaState::new(window, cx)
+                                                        .rows(3)
+                                                        .default_value(initial)
+                                                });
+                                                editor.focus_handle(cx).focus(window, cx);
+                                                v.image_state.editing_message =
+                                                    Some((msg_id, editor));
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(copy_button(msg_id, false, cx))
+                                    .child(retry_button(msg_id, false, busy, cx))
+                                    .child(delete_image_msg_button(msg_id, busy, cx)),
+                            )
+                            .into_any_element()
+                    }
+                }
                 Role::Assistant => {
                     let row = row.child(meta(format!("画图 · {}", m.created_at)));
                     match m.status {
@@ -542,9 +777,32 @@ fn messages(view: &mut ImagerView, cx: &mut Context<ImagerView>) -> AnyElement {
                         Status::Success | Status::Error => {
                             let mut row = row;
                             if !raw {
+                                if let Some(text) =
+                                    m.assistant_text.as_deref().filter(|s| !s.trim().is_empty())
+                                {
+                                    row = row.child(
+                                        div()
+                                            .debug_selector(|| "image-assistant-text".into())
+                                            .max_w(relative(0.85))
+                                            .p(px(12.))
+                                            .rounded(px(CARD_RADIUS))
+                                            .bg(color(ASSISTANT_BUBBLE))
+                                            .border_1()
+                                            .border_color(color(ASSISTANT_BORDER))
+                                            .whitespace_normal()
+                                            .child(text.to_owned()),
+                                    );
+                                }
                                 for (i, image) in m.images.iter().enumerate() {
                                     row = row.child(thumbnail(image, i, state, cx)).child(
-                                        image_actions(image, i, m.id, i + 1 == m.images.len(), cx),
+                                        image_actions(
+                                            image,
+                                            i,
+                                            m.id,
+                                            i + 1 == m.images.len(),
+                                            busy,
+                                            cx,
+                                        ),
                                     );
                                 }
                                 if !m.failures.is_empty() {
@@ -562,10 +820,17 @@ fn messages(view: &mut ImagerView, cx: &mut Context<ImagerView>) -> AnyElement {
                                     );
                                 }
                             }
-                            if raw || m.images.is_empty() {
+                            let has_prose_only = m.images.is_empty()
+                                && m.status == Status::Success
+                                && m.assistant_text
+                                    .as_deref()
+                                    .is_some_and(|s| !s.trim().is_empty());
+                            if raw || (m.images.is_empty() && !has_prose_only) {
                                 row = row
                                     .child(response_block(m, raw, &mut core.body_cache, cx))
                                     .child(div().flex().child(raw_toggle(m.id, raw, cx)));
+                            } else if has_prose_only {
+                                row = row.child(div().flex().child(raw_toggle(m.id, raw, cx)));
                             }
                             row
                         }
@@ -786,11 +1051,13 @@ fn image_actions(
     index: usize,
     id: i64,
     last: bool,
+    busy: bool,
     cx: &Context<ImagerView>,
 ) -> impl IntoElement {
     let open = image.local_path.clone();
     let copy = open.clone();
     let folder = open.clone();
+    let use_ref = open.clone();
     div()
         .id(("image-actions", index))
         .flex()
@@ -822,7 +1089,57 @@ fn image_actions(
                     }
                 })),
         )
-        .when(last, |d| d.child(raw_toggle(id, false, cx)))
+        .child(
+            icon_button("image-use-as-ref", IconName::Plus, "用作参考图", cx)
+                .debug_selector(|| "image-use-as-ref".into())
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    if v.core.add_topic_reference_existing(&use_ref) {
+                        if v.core.image_mode == ImageMode::Generate {
+                            v.core.set_image_mode(ImageMode::Edit);
+                        }
+                        v.show_toast("已添加到参考图", cx);
+                    }
+                    cx.notify();
+                })),
+        )
+        .when(last, |d| {
+            d.child(raw_toggle(id, false, cx))
+                .child(fork_topic_button(id, busy, cx))
+                .child(delete_image_msg_button(id, busy, cx))
+        })
+}
+
+fn fork_topic_button(id: i64, busy: bool, cx: &Context<ImagerView>) -> Button {
+    icon_button(
+        ("fork-topic", id as u64),
+        gpui_kit_assets::IconName::GitFork,
+        "Fork 为新话题",
+        cx,
+    )
+    .debug_selector(move || format!("image-fork-{id}"))
+    .disabled(busy)
+    .on_click(cx.listener(move |v, _, window, cx| {
+        if v.core.fork_topic_from(id).is_some() {
+            v.sync_composers(window, cx);
+            v.show_toast("已 Fork 到新话题", cx);
+        }
+        cx.notify();
+    }))
+}
+
+fn delete_image_msg_button(id: i64, busy: bool, cx: &Context<ImagerView>) -> Button {
+    icon_button(
+        ("delete-image-msg", id as u64),
+        IconName::Delete,
+        "删除消息",
+        cx,
+    )
+    .debug_selector(move || format!("image-delete-{id}"))
+    .disabled(busy)
+    .on_click(cx.listener(move |v, _, _, cx| {
+        v.core.delete_image_message(id);
+        cx.notify();
+    }))
 }
 
 #[cfg(test)]
@@ -1101,11 +1418,14 @@ mod tests {
         click(&mut cx, "retry-interrupted");
         view.read_with(&cx, |v, _| {
             let msgs = &v.core.messages;
-            assert_eq!(msgs.len(), 3);
-            assert_eq!(msgs[2].parent_id, Some(msgs[0].id));
-            assert_eq!(msgs[2].status, Status::Error);
+            assert_eq!(msgs.len(), 2);
+            assert_eq!(msgs[1].parent_id, Some(msgs[0].id));
+            // 无凭据时必须保留旧的中断状态，错误在横幅中提示。
+            assert_eq!(msgs[1].status, Status::Interrupted);
+            assert!(v.core.banner.is_some());
         });
-        assert!(cx.debug_bounds("image-error").is_some());
+        assert!(cx.debug_bounds("retry-interrupted").is_some());
+        assert!(cx.debug_bounds("banner-message").is_some());
     }
 
     #[gpui::test]

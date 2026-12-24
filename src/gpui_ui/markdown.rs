@@ -1,9 +1,10 @@
 //! 缓存与字体无关的 Markdown 语法树，绘制时使用窗口当前的主题与版面。
-use super::{ImagerView, theme::*};
+use super::{ImagerView, image_page, theme::*};
+use crate::storage;
 use gpui::{
-    Bounds, Div, FontStyle, FontWeight, InteractiveText, Pixels, SharedString, StrikethroughStyle,
-    StyleRefinement, StyledText, TextLayout, TextRun, UnderlineStyle, Window, canvas, div, fill,
-    font, point, prelude::*, px, relative, size,
+    Bounds, Div, FontStyle, FontWeight, InteractiveText, Pixels, RenderImage, SharedString,
+    StrikethroughStyle, StyleRefinement, StyledText, TextLayout, TextRun, UnderlineStyle, Window,
+    canvas, div, fill, font, img, point, prelude::*, px, relative, size,
 };
 use gpui_component::{
     ActiveTheme, IconName,
@@ -13,6 +14,7 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -41,6 +43,10 @@ pub enum Block {
     Table {
         head: Vec<Vec<Inline>>,
         rows: Vec<Vec<Vec<Inline>>>,
+    },
+    Image {
+        alt: String,
+        url: String,
     },
     Rule,
 }
@@ -114,9 +120,44 @@ fn parse_blocks(
                     *task = Some(*done);
                     it.next();
                 }
-                let inlines = parse_inlines(it, |e| matches!(e, Event::End(TagEnd::Paragraph)));
-                it.next();
-                blocks.push(Block::Para(inlines));
+                let mut parts = Vec::new();
+                while let Some(next) = it.peek() {
+                    if matches!(next, Event::End(TagEnd::Paragraph)) {
+                        it.next();
+                        break;
+                    }
+                    if matches!(next, Event::Start(Tag::Image { .. })) {
+                        let Some(Event::Start(Tag::Image { dest_url, .. })) = it.next() else {
+                            break;
+                        };
+                        let mut alt = String::new();
+                        for ev in it.by_ref() {
+                            match ev {
+                                Event::Text(t) | Event::Code(t) => alt.push_str(&t),
+                                Event::End(TagEnd::Image) => break,
+                                _ => {}
+                            }
+                        }
+                        if !parts.is_empty() {
+                            blocks.push(Block::Para(std::mem::take(&mut parts)));
+                        }
+                        blocks.push(Block::Image {
+                            alt,
+                            url: dest_url.into_string(),
+                        });
+                        continue;
+                    }
+                    let chunk = parse_inlines(it, |e| {
+                        matches!(
+                            e,
+                            Event::End(TagEnd::Paragraph) | Event::Start(Tag::Image { .. })
+                        )
+                    });
+                    parts.extend(chunk);
+                }
+                if !parts.is_empty() {
+                    blocks.push(Block::Para(parts));
+                }
             }
             Event::Start(Tag::Heading { level, .. }) => {
                 let inlines = parse_inlines(it, |e| matches!(e, Event::End(TagEnd::Heading(_))));
@@ -307,14 +348,91 @@ const BODY_LEADING: f32 = 1.6;
 const HEADING_LEADING: f32 = 1.4;
 const HEADING_SCALE: [f32; 6] = [1.65, 1.48, 1.33, 1.2, 1.1, 1.];
 
-pub(super) fn render_blocks(blocks: &[Block], window: &Window, cx: &Context<ImagerView>) -> Div {
-    block_stack(blocks, TEXT, false, window, cx)
+#[derive(Default)]
+pub struct InlineImageCache {
+    pub entries: HashMap<String, (Option<String>, image_page::ImageResource)>,
+}
+
+impl InlineImageCache {
+    pub fn clear(
+        &mut self,
+        preview: Option<&Arc<RenderImage>>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        for (_, (_, res)) in self.entries.drain() {
+            if let image_page::ImageResource::Ready(image) = res
+                && !preview.is_some_and(|cur| Arc::ptr_eq(cur, &image))
+            {
+                cx.drop_image(image, Some(window));
+            }
+        }
+    }
+
+    pub fn resolve(&mut self, url: &str, cache_dir: &Path) -> Option<(String, Arc<RenderImage>)> {
+        if let Some((path, res)) = self.entries.get(url) {
+            return match (path, res) {
+                (Some(p), image_page::ImageResource::Ready(img)) => Some((p.clone(), img.clone())),
+                _ => None,
+            };
+        }
+        let local_path: Option<PathBuf> = if url.trim_start().starts_with("data:image/") {
+            storage::decode_base64(url).ok().and_then(|bytes| {
+                let fmt = storage::detect_format(&bytes)?;
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                url.hash(&mut h);
+                let name = format!("md_inline_{:016x}.{}", h.finish(), fmt.ext());
+                let path = cache_dir.join(name);
+                if !path.exists() {
+                    let _ = std::fs::create_dir_all(cache_dir);
+                    let _ = std::fs::write(&path, &bytes);
+                }
+                Some(path)
+            })
+        } else {
+            let p = Path::new(url);
+            p.is_file().then(|| p.to_path_buf())
+        };
+        if let Some(path) = local_path {
+            let path_str = path.display().to_string();
+            match image_page::decode_image(&path_str, true) {
+                Ok((render, _)) => {
+                    self.entries.insert(
+                        url.to_owned(),
+                        (
+                            Some(path_str.clone()),
+                            image_page::ImageResource::Ready(render.clone()),
+                        ),
+                    );
+                    return Some((path_str, render));
+                }
+                Err(err) => {
+                    self.entries.insert(
+                        url.to_owned(),
+                        (None, image_page::ImageResource::Failed(err)),
+                    );
+                }
+            }
+        }
+        None
+    }
+}
+
+pub(super) fn render_blocks_with_images(
+    blocks: &[Block],
+    images: &mut InlineImageCache,
+    cache_dir: &Path,
+    window: &Window,
+    cx: &Context<ImagerView>,
+) -> Div {
+    block_stack(blocks, TEXT, false, Some((images, cache_dir)), window, cx)
 }
 
 fn block_stack(
     blocks: &[Block],
     foreground: u32,
     compact: bool,
+    mut img_ctx: Option<(&mut InlineImageCache, &Path)>,
     window: &Window,
     cx: &Context<ImagerView>,
 ) -> Div {
@@ -325,7 +443,7 @@ fn block_stack(
         .font_family(cx.theme().font_family.clone())
         .text_size(body)
         .line_height(relative(BODY_LEADING))
-        .text_color(color(foreground))
+        .text_color(surface(foreground, cx))
         .children(blocks.iter().enumerate().map(|(i, block)| {
             let gap = match (i, block) {
                 (0, _) => 0.,
@@ -348,19 +466,84 @@ fn block_stack(
                         .line_height(relative(HEADING_LEADING))
                 }
                 Block::Code { lang, text } => code_card(lang, text, window, cx),
-                Block::List { start, items } => list(*start, items, foreground, window, cx),
+                Block::List { start, items } => list(
+                    *start,
+                    items,
+                    foreground,
+                    img_ctx.as_mut().map(|(c, d)| (&mut **c, *d)),
+                    window,
+                    cx,
+                ),
                 Block::Quote(children) => div()
                     .debug_selector(|| "md-quote".into())
                     .border_l_2()
                     .border_color(color(ACCENT))
                     .pl(body)
-                    .child(block_stack(children, MUTED, false, window, cx)),
+                    .child(block_stack(
+                        children,
+                        MUTED,
+                        false,
+                        img_ctx.as_mut().map(|(c, d)| (&mut **c, *d)),
+                        window,
+                        cx,
+                    )),
                 Block::Rule => div()
                     .debug_selector(|| "md-rule".into())
                     .w_full()
                     .h(px(1.))
                     .bg(color(BORDER)),
                 Block::Table { head, rows } => table(head, rows, window, cx),
+                Block::Image { alt, url } => {
+                    if let Some((cache, dir)) = img_ctx.as_mut()
+                        && let Some((path, render_img)) = cache.resolve(url, dir)
+                    {
+                        let sz = render_img.size(0).to_pixels(1.);
+                        let max_side = f32::from(sz.width.max(sz.height)).max(1.0);
+                        let scale = (360.0_f32 / max_side).min(1.0);
+                        let shown = sz.map(|side| (side * scale).max(px(24.)));
+                        let open_path = path.clone();
+                        div().child(
+                            img(render_img)
+                                .id(("md-image", i))
+                                .debug_selector(|| "md-image".into())
+                                .w(shown.width)
+                                .h(shown.height)
+                                .rounded(px(CONTROL_RADIUS))
+                                .cursor_pointer()
+                                .role(gpui::Role::Button)
+                                .aria_label(if alt.is_empty() {
+                                    "预览图片".to_owned()
+                                } else {
+                                    alt.clone()
+                                })
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.set_viewer(Some(open_path.clone()), Some(w), cx);
+                                })),
+                        )
+                    } else {
+                        let open_url = url.clone();
+                        let label = if alt.is_empty() {
+                            format!("图片：{url}")
+                        } else {
+                            format!("图片：{alt}")
+                        };
+                        div().child(
+                            div()
+                                .id(("md-image-link", i))
+                                .debug_selector(|| "md-image-link".into())
+                                .text_color(color(ACCENT_HOVER))
+                                .cursor_pointer()
+                                .child(label)
+                                .on_click(move |_, _, cx| {
+                                    if open_url.starts_with("http://")
+                                        || open_url.starts_with("https://")
+                                    {
+                                        cx.open_url(&open_url);
+                                    }
+                                }),
+                        )
+                    }
+                }
             };
             div()
                 .id(("md-block", i))
@@ -510,6 +693,7 @@ fn list(
     start: Option<u64>,
     items: &[Item],
     foreground: u32,
+    mut img_ctx: Option<(&mut InlineImageCache, &Path)>,
     window: &Window,
     cx: &Context<ImagerView>,
 ) -> Div {
@@ -545,6 +729,7 @@ fn list(
                     &item.blocks,
                     foreground,
                     true,
+                    img_ctx.as_mut().map(|(c, d)| (&mut **c, *d)),
                     window,
                     cx,
                 )))
@@ -675,7 +860,7 @@ fn code_card(lang: &str, text: &str, window: &Window, cx: &Context<ImagerView>) 
             .p_0()
             .border_0()
             .rounded_none()
-            .bg(color(CODE_BG))
+            .bg(surface(CODE_BG, cx))
             .whitespace_nowrap()
             .font_family(mono)
             .text_size(body)
@@ -691,8 +876,8 @@ fn code_card(lang: &str, text: &str, window: &Window, cx: &Context<ImagerView>) 
         .rounded(px(CONTROL_RADIUS))
         .overflow_hidden()
         .border_1()
-        .border_color(color(BORDER))
-        .bg(color(CODE_BG))
+        .border_color(surface(BORDER, cx))
+        .bg(surface(CODE_BG, cx))
         .child(
             div()
                 .flex()

@@ -1,11 +1,17 @@
 //! Single active shared dialog, with focus confinement and Escape/cancel restoration.
 use super::{Confirm, GroupScope, ImagerView, MoveTarget, RenameTarget, theme::*};
+use crate::db::{SearchHit, SearchKind};
 use gpui::{AnyElement, Entity, Focusable, Window, div, prelude::*, px, relative};
 use gpui_component::{
     Disableable, FocusTrapElement, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
 };
+
+pub struct SearchModal {
+    pub input: Entity<InputState>,
+    pub hits: Vec<SearchHit>,
+}
 
 pub struct CreateGroupModal {
     pub scope: GroupScope,
@@ -29,9 +35,12 @@ pub struct ToastState {
 impl ImagerView {
     pub fn has_modal(&self) -> bool {
         self.core.confirm.is_some()
+            || self.core.retry_prompt.is_some()
+            || self.core.image_retry_prompt.is_some()
             || self.rename_input.is_some()
             || self.create_group.is_some()
             || self.move_group.is_some()
+            || self.search_modal.is_some()
     }
 
     fn prepare_modal(&mut self, window: Option<&Window>, cx: &mut Context<Self>) {
@@ -41,17 +50,66 @@ impl ImagerView {
         self.create_group = None;
         self.rename_input = None;
         self.move_group = None;
+        self.search_modal = None;
         self.core.confirm = None;
+        self.core.retry_prompt = None;
+        self.core.image_retry_prompt = None;
     }
 
     pub fn cancel_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.create_group = None;
         self.rename_input = None;
         self.move_group = None;
+        self.search_modal = None;
         self.core.confirm = None;
+        self.core.retry_prompt = None;
+        self.core.image_retry_prompt = None;
         if let Some(focus) = self.previous_focus.take() {
             focus.focus(window, cx);
         }
+        cx.notify();
+    }
+
+    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_modal(Some(window), cx);
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索话题、对话或消息内容…"));
+        cx.subscribe_in(
+            &input,
+            window,
+            |v, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let query = input.read(cx).value().to_string();
+                    let hits = v.core.search(&query);
+                    if let Some(m) = &mut v.search_modal {
+                        m.hits = hits;
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                } if !input.read(cx).is_composing() => {
+                    if let Some(hit) = v
+                        .search_modal
+                        .as_ref()
+                        .and_then(|m| m.hits.first())
+                        .cloned()
+                    {
+                        v.core.jump_to_search_hit(&hit);
+                        v.sync_composers(window, cx);
+                        v.cancel_modal(window, cx);
+                    }
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        input.focus_handle(cx).focus(window, cx);
+        self.search_modal = Some(SearchModal {
+            input,
+            hits: Vec::new(),
+        });
         cx.notify();
     }
 
@@ -298,6 +356,7 @@ pub fn render(
     }
     if view.rename_input.is_none()
         && view.create_group.is_none()
+        && view.search_modal.is_none()
         && !view.modal_focus.contains_focused(window, cx)
     {
         if view.previous_focus.is_none() {
@@ -310,7 +369,153 @@ pub fn render(
         .label("取消")
         .rounded(px(CONTROL_RADIUS))
         .on_click(cx.listener(|v, _, window, cx| v.cancel_modal(window, cx)));
-    let (title, body, footer) = if let Some(m) = &view.create_group {
+    let affected = view
+        .core
+        .retry_prompt
+        .as_ref()
+        .map(|r| r.affected())
+        .or_else(|| view.core.image_retry_prompt.as_ref().map(|r| r.affected()));
+    let (title, body, footer) = if let Some(affected) = affected {
+        let body = div()
+            .child(format!(
+                "重试成功后将替换所选消息之后的 {affected} 条消息。选择在分支重试可保留原历史。"
+            ))
+            .into_any_element();
+        let buttons = div()
+            .flex()
+            .gap(px(8.))
+            .child(
+                Button::new("retry-branch")
+                    .debug_selector(|| "retry-branch".into())
+                    .label("在分支重试")
+                    .on_click(cx.listener(|v, _, window, cx| {
+                        if v.core.image_retry_prompt.is_some() {
+                            v.core.confirm_image_retry(true);
+                        } else {
+                            v.core.confirm_chat_retry(true);
+                        }
+                        v.cancel_modal(window, cx);
+                        v.sync_composers(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("retry-replace")
+                    .debug_selector(|| "retry-replace".into())
+                    .label("覆盖重试")
+                    .danger()
+                    .on_click(cx.listener(|v, _, window, cx| {
+                        if v.core.image_retry_prompt.is_some() {
+                            v.core.confirm_image_retry(false);
+                        } else {
+                            v.core.confirm_chat_retry(false);
+                        }
+                        v.cancel_modal(window, cx);
+                    })),
+            );
+        ("确认重试范围", body, actions(cancel, buttons))
+    } else if let Some(m) = &view.search_modal {
+        let query = m.input.read(cx).value().to_string();
+        let mut results = div()
+            .id("search-results")
+            .max_h(px(300.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(4.));
+        if query.trim().is_empty() {
+            results = results.child(
+                div()
+                    .debug_selector(|| "search-empty".into())
+                    .py(px(16.))
+                    .text_color(surface(MUTED, cx))
+                    .text_center()
+                    .child("输入关键字以搜索历史生图话题与聊天记录"),
+            );
+        } else if m.hits.is_empty() {
+            results = results.child(
+                div()
+                    .debug_selector(|| "search-empty".into())
+                    .py(px(16.))
+                    .text_color(surface(MUTED, cx))
+                    .text_center()
+                    .child("未找到匹配项"),
+            );
+        } else {
+            results = results.children(m.hits.iter().enumerate().map(|(idx, hit)| {
+                let hit_clone = hit.clone();
+                let tag = match hit.kind {
+                    SearchKind::Topic => "生图",
+                    SearchKind::Conversation => "聊天",
+                };
+                Button::new(("search-hit", idx))
+                    .debug_selector(move || format!("search-hit-{idx}"))
+                    .ghost()
+                    .w_full()
+                    .h(px(52.))
+                    .px(px(10.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(surface(ACCENT_BG, cx))
+                                            .text_color(color(ACCENT))
+                                            .text_size(px(11.))
+                                            .child(tag),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(hit.title.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(surface(MUTED, cx))
+                                    .child(hit.snippet.clone()),
+                            ),
+                    )
+                    .on_click(cx.listener(move |v, _, window, cx| {
+                        v.core.jump_to_search_hit(&hit_clone);
+                        v.sync_composers(window, cx);
+                        v.cancel_modal(window, cx);
+                    }))
+            }));
+        }
+        let body = div()
+            .debug_selector(|| "search-modal".into())
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .debug_selector(|| "search-input".into())
+                    .child(Input::new(&m.input).aria_label("全局搜索")),
+            )
+            .child(results)
+            .into_any_element();
+        ("全局搜索", body, actions(cancel, div()))
+    } else if let Some(m) = &view.create_group {
         let empty = m.input.read(cx).value().trim().is_empty();
         let title = if m.parent_id.is_some() {
             "新建子分组"
@@ -409,10 +614,10 @@ pub fn render(
         .max_w(window.viewport_size().width * 0.9)
         .max_h(window.viewport_size().height * 0.85)
         .p(px(22.))
-        .bg(color(CHAT_BG))
+        .bg(surface(CHAT_BG, cx))
         .rounded(px(14.))
         .border_1()
-        .border_color(color(BORDER_LIGHT))
+        .border_color(surface(BORDER_LIGHT, cx))
         .shadow_xl()
         .role(gpui::Role::Dialog)
         .aria_label(title)

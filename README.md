@@ -6,19 +6,25 @@ Imager is a desktop client for AI image generation and chat. You bring your own 
 
 ### Image generation
 
-- Send a text prompt to any OpenAI-compatible `/images/generations` endpoint.
-- Choose a preset size (1024 × 1024, 2048 × 2048, 4096 × 4096) or enter a custom width and height (16–8192 pixels per side).
+- Switch between three modes in the image workspace:
+  - **Generate (`/images/generations`)**: generate 1–4 images per request with preset sizes (`1024×1024`, `2048×2048`, `4096×4096`), aspect ratio presets (`1:1`, `16:9`, `9:16`, `3:2`, `2:3`), or custom dimensions (`16–8192`).
+  - **Edit (`/images/edits`)**: attach up to 4 reference images (pick local files, drop onto the composer, or click **用作参考图** on any generated image) plus an optional PNG mask and send a multipart edit request.
+  - **Chat multi-turn image editing**: carry topic image/text history into OpenAI Responses, OpenAI Chat Completions, or Anthropic Messages endpoints for iterative visual edits, extracting returned images while displaying prose explanations.
 - Images come back as base64 data or download links. Either way they are saved to a local folder (`~/.images/` by default) and shown from disk.
 - When no image can be found in a response, the raw response is shown as text so you can see what went wrong.
-- Click a thumbnail to preview the image. Scroll to zoom, drag to pan, double-click to reset and press Esc to close. You can also copy an image, open its folder, inspect the raw response or retry a prompt.
+- Click a thumbnail to preview the image. Scroll to zoom, drag to pan, double-click to reset and press Esc to close. You can also copy an image, use it as a reference, open its folder, inspect the raw response or retry a prompt.
 - Topics are titled automatically by a text model of your choice, and you can rename them at any time.
 
 ### Chat
 
-- Stream multi-turn conversations using the OpenAI Responses API or the Anthropic Messages API.
-- Create assistants with separate system prompts and conversations. The built-in `default` assistant cannot be deleted.
-- Chat excludes model IDs containing `image` or `video` (case-insensitive). Image generation lists models from enabled OpenAI-compatible providers only.
-- Replies are rendered as Markdown: headings, lists, tables, quotes, links, and syntax-highlighted code blocks with a copy button.
+- Stream multi-turn conversations using the OpenAI Responses API (`/responses`), OpenAI Chat Completions API (`/chat/completions`), or Anthropic Messages API (`/messages`).
+- Control active and past turns: stop streaming replies mid-generation (preserving partial text and thinking), regenerate an assistant reply, edit a user message and resend from that turn, or delete individual messages.
+- Display reasoning/thinking streams (Claude `thinking_delta`, OpenAI Responses `reasoning`, Chat Completions `reasoning_content`) in a collapsible **思考过程** panel alongside token usage and sanitized raw requests.
+- Configure per-assistant system prompts, `temperature`, `max_tokens`, `history_limit`, and `reasoning_effort`. The built-in `default` assistant cannot be deleted.
+- Attach images (PNG/JPEG/WebP/GIF), PDFs, and UTF-8 text/code files via the attachment button, `Cmd+V` clipboard image paste, or file drag-and-drop. Pending attachments stay isolated per conversation; sent attachments and inline Markdown images render with click-to-preview in the built-in viewer.
+- Export any conversation to Markdown (including attachments and collapsible `<details>` thinking blocks).
+- Chat excludes model IDs containing `image` or `video` (case-insensitive). Standard/Edit image generation lists models from enabled OpenAI-compatible providers; Chat image mode lists all enabled providers.
+- Replies are rendered as Markdown: headings, lists, tables, quotes, links, inline images, and syntax-highlighted code blocks with a copy button.
 
 ### Groups and drafts
 
@@ -28,8 +34,9 @@ Imager is a desktop client for AI image generation and chat. You bring your own 
 
 ### General
 
-- Manage providers (name, base URL, API key, type). Filter fetched models by space-separated keywords, select the matches and save the models you use.
-- Choose a Chinese-capable system font and adjust text size (12–18 pt). Preferences apply immediately, including to Markdown replies.
+- Manage providers (name, base URL, API key, type: OpenAI Responses, OpenAI Chat, Claude). Filter fetched models by space-separated keywords, select the matches and save the models you use.
+- Choose Light, Dark, or System theme, pick a Chinese-capable system font, and adjust text size (12–18 pt). Preferences apply immediately, including to Markdown replies and code highlighting.
+- Global search (`Cmd+K`) across image topics, chat conversations, and message bodies with direct jump; keyboard shortcuts `Cmd+N` (new topic/conversation) and `Cmd+1/2/3` (switch workspace).
 - On macOS, closing the window hides it and its Dock icon when the menu bar icon is available. Use that icon to show Imager again or quit.
 
 The user interface is in Chinese.
@@ -37,7 +44,8 @@ The user interface is in Chinese.
 ## Data storage
 
 - Settings, providers, and chat history are stored in `~/.config/imageclient/imageclient.db`. The file is created with `0600` permissions.
-- Opening a schema v2 database upgrades it to v3. Existing topics and conversations start in their respective `default` groups.
+- Opening a schema v1–v4 database upgrades it automatically in a single transaction to v5 without losing existing data.
+- Local copies of chat attachments and reference images are stored under `attachments/` next to the database file.
 - API keys are stored only in this local database.
 - To use a different database file, set the `IMAGECLIENT_DB` environment variable.
 - Generated images go to `~/.images/` by default. You can change this in Settings → 偏好设置 (Preferences).

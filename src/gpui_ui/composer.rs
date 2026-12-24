@@ -1,13 +1,19 @@
 //! 生图与聊天独立保存编辑器。全宽 Textarea 自行滚动，悬浮操作独占底部安全区。
-use gpui::{App, Div, Entity, Focusable, Window, div, prelude::*, px};
+use gpui::{
+    App, ClipboardEntry, Div, Entity, ExternalPaths, Focusable, KeyDownEvent, Window, div,
+    prelude::*, px,
+};
 use gpui_component::{
-    ActiveTheme, Disableable, Size,
+    ActiveTheme, Disableable, IconName, Size,
     button::{Button, ButtonVariants},
     input::{Enter, InputEvent, Textarea, TextareaState},
 };
 
-use super::{ImagerView, theme::*};
+use super::{ImagerView, image_page::ImageResource, theme::*};
 use crate::core::{AppCore, DraftStore, Page};
+use crate::db::ImageMode;
+use crate::storage::AttachmentKind;
+use gpui::img;
 
 const SEND_HEIGHT: f32 = 28.;
 const SEND_BOTTOM: f32 = 8.;
@@ -184,6 +190,110 @@ impl ImagerView {
         cx.notify();
     }
 
+    pub fn paste_clipboard_image_for_chat(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        let image = item.entries.into_iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(img) => Some(img),
+            _ => None,
+        });
+        let Some(image) = image else {
+            return false;
+        };
+        let ext = match image.format {
+            gpui::ImageFormat::Png => "png",
+            gpui::ImageFormat::Jpeg => "jpg",
+            gpui::ImageFormat::Webp => "webp",
+            gpui::ImageFormat::Gif => "gif",
+            _ => "png",
+        };
+        let name = format!("clipboard.{ext}");
+        let added = self.core.add_chat_attachment_bytes(&name, image.bytes());
+        cx.notify();
+        added
+    }
+
+    pub fn pick_chat_attachments(&mut self, cx: &mut Context<Self>) {
+        let pick = cx
+            .background_executor()
+            .spawn(async { rfd::FileDialog::new().pick_files() });
+        cx.spawn(async move |view, cx| {
+            if let Some(paths) = pick.await {
+                let _ = view.update(cx, |v, cx| {
+                    for path in paths {
+                        v.core.add_chat_attachment_file(&path);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn paste_clipboard_image_for_topic(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        let image = item.entries.into_iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(img) => Some(img),
+            _ => None,
+        });
+        let Some(image) = image else {
+            return false;
+        };
+        let ext = match image.format {
+            gpui::ImageFormat::Png => "png",
+            gpui::ImageFormat::Jpeg => "jpg",
+            gpui::ImageFormat::Webp => "webp",
+            gpui::ImageFormat::Gif => "gif",
+            _ => "png",
+        };
+        let name = format!("clipboard.{ext}");
+        let added = self.core.add_topic_reference_bytes(&name, image.bytes());
+        if added && self.core.image_mode == ImageMode::Generate {
+            self.core.set_image_mode(ImageMode::Edit);
+        }
+        cx.notify();
+        added
+    }
+
+    pub fn pick_topic_references(&mut self, cx: &mut Context<Self>) {
+        let pick = cx.background_executor().spawn(async {
+            rfd::FileDialog::new()
+                .add_filter("图片", &["png", "jpg", "jpeg", "webp", "gif"])
+                .pick_files()
+        });
+        cx.spawn(async move |view, cx| {
+            if let Some(paths) = pick.await {
+                let _ = view.update(cx, |v, cx| {
+                    for path in paths {
+                        v.core.add_topic_reference_file(&path);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn pick_topic_mask(&mut self, cx: &mut Context<Self>) {
+        let pick = cx.background_executor().spawn(async {
+            rfd::FileDialog::new()
+                .add_filter("PNG 蒙版", &["png"])
+                .pick_file()
+        });
+        cx.spawn(async move |view, cx| {
+            if let Some(path) = pick.await {
+                let _ = view.update(cx, |v, cx| {
+                    v.core.set_topic_mask_file(&path);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn render_image_composer(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.render_composer(ComposerScope::Image, window, cx)
     }
@@ -205,7 +315,27 @@ impl ImagerView {
         let height = window.viewport_size().height.into();
         let input = &self.composer(scope).read(cx).input;
         let focused = input.focus_handle(cx).is_focused(window);
-        let blocker = scope.blocker(&self.core);
+        let image_input = (scope == ComposerScope::Image).then(|| self.core.image_input());
+        let blocker = match &image_input {
+            Some(input) => self.core.send_blocker_for(input),
+            None => self.core.talk_send_blocker(),
+        };
+        let chat_attachments = if scope == ComposerScope::Chat {
+            self.core
+                .chat_attachments_draft
+                .get(self.core.current_conversation)
+        } else {
+            &[]
+        };
+        let topic_refs = image_input
+            .as_ref()
+            .filter(|i| !i.automatic)
+            .map(|i| i.references.as_slice())
+            .unwrap_or_default();
+        let topic_mask = image_input.as_ref().and_then(|i| i.mask.as_ref());
+        let has_chip_bar =
+            !chat_attachments.is_empty() || !topic_refs.is_empty() || topic_mask.is_some();
+        let att_bar_height = if has_chip_bar { 36. } else { 0. };
         let editor = Textarea::new(input)
             .aria_label(label)
             .w_full()
@@ -213,51 +343,361 @@ impl ImagerView {
             .bordered(false)
             .text_size(cx.theme().font_size)
             .line_height(px(line_height(cx)))
-            .min_h(px(84. - CHROME))
-            .max_h(px(input_max_height(height)));
-        let action = Button::new(send)
-            .debug_selector(|| send.into())
-            .label("发送")
-            .h(px(SEND_HEIGHT))
-            .min_w(px(58.))
-            .rounded(px(14.))
-            .primary()
-            .disabled(blocker.is_some())
-            .tooltip(blocker.unwrap_or("Enter 发送，Shift+Enter 换行"))
-            .on_click(
-                cx.listener(move |view, _, window, cx| view.send_composer(scope, window, cx)),
+            .min_h(px((84. - CHROME - att_bar_height).max(24.)))
+            .max_h(px((input_max_height(height) - att_bar_height).max(40.)));
+        let chat_streaming_id = (scope == ComposerScope::Chat)
+            .then_some(self.core.current_conversation)
+            .flatten()
+            .filter(|id| self.core.chatting.contains(id));
+        let image_generating_id = (scope == ComposerScope::Image)
+            .then_some(self.core.current_topic)
+            .flatten()
+            .filter(|id| self.core.generating.contains(id));
+        let stop_square = |id: &'static str| {
+            Button::new(id)
+                .debug_selector(move || id.into())
+                .size(px(SEND_HEIGHT))
+                .px_0()
+                .rounded(px(7.))
+                .danger()
+                .accessibility_label("停止生成")
+                .tooltip("停止生成")
+                .child(div().size(px(10.)).rounded(px(2.)).bg(color(CHAT_BG)))
+        };
+        let action = if let Some(conv_id) = chat_streaming_id {
+            stop_square("chat-stop").on_click(cx.listener(move |view, _, _, cx| {
+                view.core.stop_chat(conv_id);
+                cx.notify();
+            }))
+        } else if let Some(topic_id) = image_generating_id {
+            stop_square("image-stop").on_click(cx.listener(move |view, _, _, cx| {
+                view.core.stop_generation(topic_id);
+                cx.notify();
+            }))
+        } else {
+            Button::new(send)
+                .debug_selector(|| send.into())
+                .label("发送")
+                .h(px(SEND_HEIGHT))
+                .min_w(px(58.))
+                .rounded(px(14.))
+                .primary()
+                .disabled(blocker.is_some())
+                .tooltip(blocker.unwrap_or("Enter 发送，Shift+Enter 换行"))
+                .on_click(
+                    cx.listener(move |view, _, window, cx| view.send_composer(scope, window, cx)),
+                )
+        };
+        let mut inner = div()
+            .id(card)
+            .debug_selector(|| card.into())
+            // Input emits PressEnter then propagates submit actions. Consume them
+            // here so the platform cannot insert a second newline as text input.
+            .on_action(|_: &Enter, _, cx| cx.stop_propagation())
+            .relative()
+            .w_full()
+            .pb(px(SAFE_AREA))
+            .min_h(px(84.))
+            .max_h(px(composer_max_height(height)))
+            .rounded(px(CARD_RADIUS))
+            .bg(surface(CHAT_BG, cx))
+            .border_1()
+            .border_color(if focused {
+                color(ACCENT)
+            } else {
+                surface(BORDER, cx)
+            });
+
+        if scope == ComposerScope::Chat {
+            inner = inner
+                .on_drop(cx.listener(|view, paths: &ExternalPaths, _, cx| {
+                    for path in paths.paths() {
+                        view.core.add_chat_attachment_file(path);
+                    }
+                    cx.notify();
+                }))
+                .on_key_down(cx.listener(|view, e: &KeyDownEvent, _, cx| {
+                    if e.keystroke.key == "v"
+                        && (e.keystroke.modifiers.platform || e.keystroke.modifiers.control)
+                        && view.paste_clipboard_image_for_chat(cx)
+                    {
+                        cx.stop_propagation();
+                    }
+                }));
+            if !chat_attachments.is_empty() {
+                let chips = div()
+                    .id("chat-draft-attachments")
+                    .debug_selector(|| "chat-draft-attachments".into())
+                    .w_full()
+                    .h(px(36.))
+                    .px(px(10.))
+                    .pt(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .overflow_x_scroll()
+                    .children(chat_attachments.iter().enumerate().map(|(idx, att)| {
+                        let tag = match att.kind {
+                            AttachmentKind::Image => "图",
+                            AttachmentKind::Pdf => "PDF",
+                            AttachmentKind::Text => "文",
+                        };
+                        div()
+                            .id(("chat-draft-att", idx))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(8.))
+                            .h(px(26.))
+                            .rounded(px(6.))
+                            .bg(color(PANEL_BG))
+                            .border_1()
+                            .border_color(color(BORDER))
+                            .text_size(px(12.))
+                            .child(div().text_color(color(ACCENT_HOVER)).child(tag))
+                            .child(div().max_w(px(140.)).truncate().child(att.filename.clone()))
+                            .child(
+                                Button::new(("chat-remove-att", idx))
+                                    .debug_selector(move || format!("chat-remove-attachment-{idx}"))
+                                    .ghost()
+                                    .size(px(18.))
+                                    .px_0()
+                                    .accessibility_label("移除附件")
+                                    .child("×")
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.core.remove_chat_attachment(idx);
+                                        cx.notify();
+                                    })),
+                            )
+                    }));
+                inner = inner.child(chips);
+            }
+        } else {
+            // Image composer: support drag-drop, Cmd+V clipboard image paste & reference chip bar
+            inner = inner
+                .on_drop(cx.listener(|view, paths: &ExternalPaths, _, cx| {
+                    let mut any = false;
+                    for path in paths.paths() {
+                        any |= view.core.add_topic_reference_file(path);
+                    }
+                    if any && view.core.image_mode == ImageMode::Generate {
+                        view.core.set_image_mode(ImageMode::Edit);
+                    }
+                    cx.notify();
+                }))
+                .on_key_down(cx.listener(|view, e: &KeyDownEvent, _, cx| {
+                    if e.keystroke.key == "v"
+                        && (e.keystroke.modifiers.platform || e.keystroke.modifiers.control)
+                        && view.paste_clipboard_image_for_topic(cx)
+                    {
+                        cx.stop_propagation();
+                    }
+                }));
+            if !topic_refs.is_empty() || topic_mask.is_some() {
+                let mut chips = div()
+                    .id("image-draft-references")
+                    .debug_selector(|| "image-draft-references".into())
+                    .w_full()
+                    .h(px(36.))
+                    .px(px(10.))
+                    .pt(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .overflow_x_scroll()
+                    .children(topic_refs.iter().enumerate().map(|(idx, r)| {
+                        div()
+                            .id(("image-draft-ref", idx))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(8.))
+                            .h(px(26.))
+                            .rounded(px(6.))
+                            .bg(color(PANEL_BG))
+                            .border_1()
+                            .border_color(color(BORDER))
+                            .text_size(px(12.))
+                            .children(match self.image_state.images.get(&r.local_path) {
+                                Some(ImageResource::Ready(data)) => {
+                                    Some(img(data.clone()).size(px(20.)).rounded(px(4.)))
+                                }
+                                _ => None,
+                            })
+                            .child(div().text_color(color(ACCENT_HOVER)).child("参考图"))
+                            .child(div().max_w(px(130.)).truncate().child(r.filename.clone()))
+                            .child(
+                                Button::new(("image-remove-ref", idx))
+                                    .debug_selector(move || format!("image-remove-ref-{idx}"))
+                                    .ghost()
+                                    .size(px(18.))
+                                    .px_0()
+                                    .accessibility_label("移除参考图")
+                                    .child("×")
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.core.remove_topic_reference(idx);
+                                        cx.notify();
+                                    })),
+                            )
+                    }));
+                if let Some(mask) = topic_mask {
+                    chips = chips.child(
+                        div()
+                            .id("image-draft-mask")
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(8.))
+                            .h(px(26.))
+                            .rounded(px(6.))
+                            .bg(color(WARN_BG))
+                            .border_1()
+                            .border_color(color(WARN))
+                            .text_size(px(12.))
+                            .child(div().text_color(color(WARN)).child("蒙版"))
+                            .child(
+                                div()
+                                    .max_w(px(120.))
+                                    .truncate()
+                                    .child(mask.filename.clone()),
+                            )
+                            .child(
+                                Button::new("image-remove-mask")
+                                    .debug_selector(|| "image-remove-mask".into())
+                                    .ghost()
+                                    .size(px(18.))
+                                    .px_0()
+                                    .accessibility_label("移除蒙版")
+                                    .child("×")
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.core.clear_topic_mask();
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+                }
+                inner = inner.child(chips);
+            }
+        }
+
+        inner = inner.child(editor);
+
+        if scope == ComposerScope::Chat {
+            inner = inner.child(
+                div()
+                    .absolute()
+                    .left(px(10.))
+                    .bottom(px(SEND_BOTTOM))
+                    .child(
+                        icon_button("chat-attach-btn", IconName::Plus, "添加附件", cx)
+                            .debug_selector(|| "chat-attach-btn".into())
+                            .disabled(chat_streaming_id.is_some())
+                            .on_click(cx.listener(|v, _, _, cx| v.pick_chat_attachments(cx))),
+                    ),
             );
+        } else if let Some(input) = &image_input {
+            let auto_prev = input.references.first().filter(|_| input.automatic);
+            let destination = self
+                .core
+                .chat_model
+                .as_ref()
+                .and_then(|(id, _)| self.core.provider(*id))
+                .map_or("未选供应商", |p| p.name.as_str());
+            let action = if input.mode == ImageMode::Chat {
+                "对话改图"
+            } else {
+                input.mode.label()
+            };
+            let mut tools = div()
+                .absolute()
+                .left(px(10.))
+                .bottom(px(SEND_BOTTOM))
+                .flex()
+                .items_center()
+                .gap(px(6.));
+            if self.core.image_mode != ImageMode::Generate {
+                tools = tools.child(
+                    icon_button("image-ref-btn", IconName::Plus, "添加参考图", cx)
+                        .debug_selector(|| "image-ref-btn".into())
+                        .on_click(cx.listener(|v, _, _, cx| v.pick_topic_references(cx))),
+                );
+            }
+            if self.core.image_mode == ImageMode::Edit {
+                tools = tools.child(
+                    Button::new("image-mask-btn")
+                        .debug_selector(|| "image-mask-btn".into())
+                        .label(if topic_mask.is_some() {
+                            "更换蒙版"
+                        } else {
+                            "蒙版"
+                        })
+                        .h(px(28.))
+                        .px(px(8.))
+                        .ghost()
+                        .text_size(px(12.))
+                        .tooltip("选择 PNG 透明蒙版图（可选）")
+                        .on_click(cx.listener(|v, _, _, cx| v.pick_topic_mask(cx))),
+                );
+            }
+            if let Some(prev) = auto_prev {
+                let thumb = match self.image_state.images.get(&prev.local_path) {
+                    Some(ImageResource::Ready(data)) => Some(
+                        img(data.clone())
+                            .size(px(20.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(surface(BORDER, cx)),
+                    ),
+                    _ => None,
+                };
+                tools = tools.child(
+                    div()
+                        .debug_selector(|| "image-auto-prev-hint".into())
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .px(px(6.))
+                        .h(px(24.))
+                        .rounded(px(6.))
+                        .bg(surface(PANEL_BG, cx))
+                        .border_1()
+                        .border_color(surface(BORDER, cx))
+                        .text_size(px(11.))
+                        .text_color(surface(MUTED, cx))
+                        .children(thumb)
+                        .child("沿用上图"),
+                );
+            }
+            tools = tools.child(
+                div()
+                    .debug_selector(|| "image-effective-mode".into())
+                    .text_size(px(12.))
+                    .text_color(surface(MUTED, cx))
+                    .max_w(px(180.))
+                    .truncate()
+                    .child(format!("本次{action} · {destination}")),
+            );
+            inner = inner.child(tools);
+        }
+
+        inner = inner.child(
+            div()
+                .absolute()
+                .right(px(14.))
+                .bottom(px(SEND_BOTTOM))
+                .child(action),
+        );
+
         div()
             .flex_none()
             .w_full()
             .px(px(24.))
             .pt(px(6.))
             .pb(px(16.))
-            .child(
-                div()
-                    .id(card)
-                    .debug_selector(|| card.into())
-                    // Input emits PressEnter then propagates submit actions. Consume them
-                    // here so the platform cannot insert a second newline as text input.
-                    .on_action(|_: &Enter, _, cx| cx.stop_propagation())
-                    .relative()
-                    .w_full()
-                    .pb(px(SAFE_AREA))
-                    .min_h(px(84.))
-                    .max_h(px(composer_max_height(height)))
-                    .rounded(px(CARD_RADIUS))
-                    .bg(color(CHAT_BG))
-                    .border_1()
-                    .border_color(color(if focused { ACCENT } else { BORDER }))
-                    .child(editor)
-                    .child(
-                        div()
-                            .absolute()
-                            .right(px(14.))
-                            .bottom(px(SEND_BOTTOM))
-                            .child(action),
-                    ),
-            )
+            .child(inner)
     }
 }
 

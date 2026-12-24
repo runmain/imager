@@ -172,6 +172,8 @@ fn settings_defaults_and_roundtrip() {
         title_prompt: "自定义 {prompt}".into(),
         ui_font: Some("PingFang SC".into()),
         ui_font_size: 16,
+        ui_theme: imageclient::db::ThemePreference::Light,
+        cmd_q_behavior: imageclient::db::CmdQBehavior::HideToTray,
     };
     db.save_settings(&new).unwrap();
     drop(db);
@@ -512,7 +514,7 @@ fn legacy_data(c: &rusqlite::Connection) -> Vec<Vec<Vec<rusqlite::types::Value>>
             .unwrap();
         let n = stmt
             .column_names()
-            .take_while(|&name| name != "group_id")
+            .take_while(|&name| !matches!(name, "group_id" | "temperature" | "mode" | "thinking"))
             .count();
         stmt.query_map([], |r| {
             (0..n).map(|i| r.get(i)).collect::<rusqlite::Result<_>>()
@@ -535,7 +537,7 @@ fn migrate_v2_to_v4_preserves_all_rows_and_assigns_defaults_once() {
         assert_eq!(
             c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            4
+            5
         );
         assert_eq!(legacy_data(&c), before);
         assert_eq!(
@@ -813,7 +815,7 @@ fn v4_upgrades_v3_in_place_once_and_preserves_membership_and_order() {
         assert_eq!(
             c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            4
+            5
         );
         assert_eq!(legacy_data(&c), before);
         for table in ["topic_groups", "conversation_groups"] {
@@ -1003,4 +1005,797 @@ fn v4_failure_rolls_back_path_expansion_and_reparenting() {
     assert!(db.move_topic_group(source, Some(b)).is_err());
     assert!(db.create_topic_group_under("C", Some(b)).is_err());
     assert_eq!(db.list_topic_groups().unwrap(), before);
+}
+
+// multimodal-chat-and-image-edit M1: Schema v5 migration and data persistence
+#[test]
+fn migrate_v4_to_v5_preserves_all_rows_and_extends_columns() {
+    let (_dir, path) = fresh();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE providers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            base_url TEXT NOT NULL,
+            api_key TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            sort INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'openai'
+        );
+        INSERT INTO providers (name, base_url, api_key, kind, created_at, updated_at)
+        VALUES ('TestProvider', 'https://api.openai.com', 'test-key', 'openai', '2026-01-01', '2026-01-01');
+        CREATE TABLE provider_models (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            provider_id INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+            model_id TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE(provider_id, model_id)
+        );
+        CREATE TABLE preferences (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE topic_groups (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            is_default INTEGER NOT NULL DEFAULT 0,
+            sort INTEGER NOT NULL DEFAULT 0,
+            collapsed INTEGER NOT NULL DEFAULT 0,
+            parent_id INTEGER REFERENCES topic_groups(id) ON DELETE NO ACTION,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO topic_groups (name, is_default, created_at, updated_at) VALUES ('default', 1, '2026-01-01', '2026-01-01');
+        CREATE TABLE topics (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            group_id INTEGER REFERENCES topic_groups(id) ON DELETE SET NULL,
+            title TEXT NOT NULL,
+            title_source TEXT NOT NULL DEFAULT 'default',
+            title_error TEXT,
+            last_provider_id INTEGER,
+            last_model_id TEXT,
+            last_size TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO topics (title, created_at, updated_at) VALUES ('T1', '2026-01-01', '2026-01-01');
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+            parent_id INTEGER,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            provider_id INTEGER,
+            model_id TEXT,
+            size TEXT,
+            request_json TEXT,
+            status TEXT NOT NULL,
+            http_status INTEGER,
+            response_body TEXT,
+            error TEXT,
+            failures TEXT,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO messages (topic_id, role, content, status, created_at) VALUES (1, 'user', 'hi', 'success', '2026-01-01');
+        CREATE TABLE message_images (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            local_path TEXT NOT NULL,
+            format TEXT NOT NULL,
+            width INTEGER,
+            height INTEGER,
+            source TEXT NOT NULL,
+            origin TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE assistants (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            system_prompt TEXT NOT NULL DEFAULT '',
+            is_default INTEGER NOT NULL DEFAULT 0,
+            sort INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO assistants (name, system_prompt, is_default, created_at, updated_at)
+        VALUES ('default', 'system', 1, '2026-01-01', '2026-01-01');
+        CREATE TABLE conversation_groups (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            assistant_id INTEGER NOT NULL REFERENCES assistants(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            is_default INTEGER NOT NULL DEFAULT 0,
+            sort INTEGER NOT NULL DEFAULT 0,
+            collapsed INTEGER NOT NULL DEFAULT 0,
+            parent_id INTEGER REFERENCES conversation_groups(id) ON DELETE NO ACTION,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO conversation_groups (assistant_id, name, is_default, created_at, updated_at)
+        VALUES (1, 'default', 1, '2026-01-01', '2026-01-01');
+        CREATE TABLE conversations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            assistant_id INTEGER NOT NULL REFERENCES assistants(id) ON DELETE CASCADE,
+            group_id INTEGER REFERENCES conversation_groups(id) ON DELETE SET NULL,
+            title TEXT NOT NULL,
+            title_source TEXT NOT NULL DEFAULT 'default',
+            title_error TEXT,
+            last_provider_id INTEGER,
+            last_model_id TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO conversations (assistant_id, title, created_at, updated_at) VALUES (1, 'C1', '2026-01-01', '2026-01-01');
+        CREATE TABLE chat_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            provider_id INTEGER,
+            model_id TEXT,
+            request_json TEXT,
+            status TEXT NOT NULL,
+            http_status INTEGER,
+            error TEXT,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO chat_messages (conversation_id, role, content, status, created_at)
+        VALUES (1, 'user', 'hello', 'success', '2026-01-01');
+        PRAGMA user_version = 4;
+    "#,
+    )
+    .unwrap();
+    drop(conn);
+
+    let (db, bak) = Db::open(&path).unwrap();
+    assert!(bak.is_none());
+
+    // Check user_version is 5
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let v: i64 = raw
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 5);
+
+    // Check Assistant fields
+    let assts = db.list_assistants().unwrap();
+    assert_eq!(assts.len(), 1);
+    assert_eq!(assts[0].temperature, None);
+    assert_eq!(assts[0].max_tokens, None);
+    assert_eq!(assts[0].history_limit, None);
+    assert_eq!(assts[0].reasoning_effort, None);
+
+    // Check ChatMessage fields
+    let msgs = db.list_chat_messages(1).unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].thinking, "");
+    assert_eq!(msgs[0].response_body, None);
+    assert_eq!(msgs[0].input_tokens, None);
+    assert_eq!(msgs[0].output_tokens, None);
+
+    // Check tables chat_attachments and message_references exist
+    let count: i64 = raw
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('chat_attachments', 'message_references')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn assistant_params_validation_and_update() {
+    let (_dir, path) = fresh();
+    let (db, _) = Db::open(&path).unwrap();
+    let aid = db.add_assistant("ParamTest", "sys").unwrap();
+    let mut a = db
+        .list_assistants()
+        .unwrap()
+        .into_iter()
+        .find(|x| x.id == aid)
+        .unwrap();
+
+    // Invalid temperature
+    a.temperature = Some(2.1);
+    assert!(db.update_assistant(&a).unwrap_err().contains("temperature"));
+    a.temperature = Some(-0.1);
+    assert!(db.update_assistant(&a).unwrap_err().contains("temperature"));
+    a.temperature = Some(0.7);
+
+    // Invalid max_tokens
+    a.max_tokens = Some(63);
+    assert!(db.update_assistant(&a).unwrap_err().contains("max_tokens"));
+    a.max_tokens = Some(128_001);
+    assert!(db.update_assistant(&a).unwrap_err().contains("max_tokens"));
+    a.max_tokens = Some(4096);
+
+    // Invalid history_limit
+    a.history_limit = Some(0);
+    assert!(
+        db.update_assistant(&a)
+            .unwrap_err()
+            .contains("history_limit")
+    );
+    a.history_limit = Some(101);
+    assert!(
+        db.update_assistant(&a)
+            .unwrap_err()
+            .contains("history_limit")
+    );
+    a.history_limit = Some(10);
+
+    // Invalid reasoning_effort
+    a.reasoning_effort = Some("invalid".into());
+    assert!(
+        db.update_assistant(&a)
+            .unwrap_err()
+            .contains("reasoning_effort")
+    );
+    a.reasoning_effort = Some("medium".into());
+
+    // Valid save
+    db.update_assistant(&a).unwrap();
+    let reloaded = db
+        .list_assistants()
+        .unwrap()
+        .into_iter()
+        .find(|x| x.id == aid)
+        .unwrap();
+    assert_eq!(reloaded.temperature, Some(0.7));
+    assert_eq!(reloaded.max_tokens, Some(4096));
+    assert_eq!(reloaded.history_limit, Some(10));
+    assert_eq!(reloaded.reasoning_effort.as_deref(), Some("medium"));
+}
+
+#[test]
+fn chat_delete_and_edit_truncate_atomic() {
+    let (_dir, path) = fresh();
+    let (db, _) = Db::open(&path).unwrap();
+    let aid = db.list_assistants().unwrap()[0].id;
+    let conv = db.create_conversation(aid).unwrap();
+    let pid = db
+        .add_provider(
+            "P1",
+            "https://api.openai.com",
+            "k",
+            ProviderKind::OpenAIChat,
+        )
+        .unwrap();
+
+    let u1 = db.add_chat_user(conv.id, "q1", pid, "m", "{}").unwrap();
+    let a1 = db.add_chat_pending(conv.id).unwrap();
+    db.finish_chat(a1, Status::Success, "ans1", Some(200), None)
+        .unwrap();
+
+    let u2 = db.add_chat_user(conv.id, "q2", pid, "m", "{}").unwrap();
+    let a2 = db.add_chat_pending(conv.id).unwrap();
+    db.finish_chat(a2, Status::Success, "ans2", Some(200), None)
+        .unwrap();
+
+    assert_eq!(db.list_chat_messages(conv.id).unwrap().len(), 4);
+
+    // Edit u2 and truncate
+    db.edit_chat_user_and_truncate(conv.id, u2, "new_q2", pid, "m2", "{\"new\":1}")
+        .unwrap();
+    let msgs = db.list_chat_messages(conv.id).unwrap();
+    assert_eq!(msgs.len(), 3); // u1, a1, u2
+    assert_eq!(msgs[2].id, u2);
+    assert_eq!(msgs[2].content, "new_q2");
+    assert_eq!(msgs[2].model_id.as_deref(), Some("m2"));
+    assert_eq!(msgs[2].request_json.as_deref(), Some("{\"new\":1}"));
+
+    // Delete a single message
+    db.delete_chat_message(msgs[1].id).unwrap(); // delete a1
+    let msgs2 = db.list_chat_messages(conv.id).unwrap();
+    assert_eq!(msgs2.len(), 2);
+    assert_eq!(msgs2[0].id, u1);
+    assert_eq!(msgs2[1].id, u2);
+
+    // Delete messages from
+    let a2_new = db.add_chat_pending(conv.id).unwrap();
+    let _u3 = db.add_chat_user(conv.id, "q3", pid, "m", "{}").unwrap();
+    assert_eq!(db.list_chat_messages(conv.id).unwrap().len(), 4);
+    db.delete_chat_messages_from(conv.id, a2_new).unwrap();
+    let msgs3 = db.list_chat_messages(conv.id).unwrap();
+    assert_eq!(msgs3.len(), 2);
+    assert_eq!(msgs3[0].id, u1);
+    assert_eq!(msgs3[1].id, u2);
+}
+
+#[test]
+fn provider_kind_openai_chat_and_compatibility() {
+    assert_eq!(ProviderKind::ALL.len(), 3);
+    assert!(ProviderKind::OpenAI.is_openai_compatible());
+    assert!(ProviderKind::OpenAIChat.is_openai_compatible());
+    assert!(!ProviderKind::Anthropic.is_openai_compatible());
+
+    assert_eq!(ProviderKind::OpenAI.as_str(), "openai");
+    assert_eq!(ProviderKind::OpenAIChat.as_str(), "openai_chat");
+    assert_eq!(ProviderKind::Anthropic.as_str(), "anthropic");
+
+    assert_eq!(ProviderKind::parse("openai"), ProviderKind::OpenAI);
+    assert_eq!(ProviderKind::parse("openai_chat"), ProviderKind::OpenAIChat);
+    assert_eq!(ProviderKind::parse("anthropic"), ProviderKind::Anthropic);
+    assert_eq!(ProviderKind::parse("unknown"), ProviderKind::OpenAI);
+
+    assert_eq!(ProviderKind::OpenAI.label(), "OpenAI");
+    assert_eq!(ProviderKind::OpenAIChat.label(), "OpenAI Chat");
+    assert_eq!(ProviderKind::Anthropic.label(), "Claude");
+}
+
+#[test]
+fn chat_attachments_crud_and_cascade() {
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("data.db");
+    let (db, _) = Db::open(&db_path).unwrap();
+
+    assert_eq!(db.attachments_dir(), temp.path().join("attachments"));
+
+    let pid = db
+        .add_provider("test_p", "https://api.test", "key", ProviderKind::OpenAI)
+        .unwrap();
+    let aid = db.add_assistant("Attach Asst", "sys").unwrap();
+    let conv = db.create_conversation(aid).unwrap();
+
+    let new_atts = vec![
+        imageclient::db::NewAttachment {
+            kind: imageclient::storage::AttachmentKind::Image,
+            filename: "photo.png".into(),
+            mime_type: "image/png".into(),
+            local_path: "/tmp/photo.png".into(),
+            size_bytes: 1024,
+            width: Some(100),
+            height: Some(200),
+        },
+        imageclient::db::NewAttachment {
+            kind: imageclient::storage::AttachmentKind::Text,
+            filename: "readme.txt".into(),
+            mime_type: "text/plain".into(),
+            local_path: "/tmp/readme.txt".into(),
+            size_bytes: 50,
+            width: None,
+            height: None,
+        },
+    ];
+
+    let user_id = db
+        .add_chat_user_with_attachments(conv.id, "Here are files", pid, "gpt-4", "{}", &new_atts)
+        .unwrap();
+
+    let msgs = db.list_chat_messages(conv.id).unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].id, user_id);
+    assert_eq!(msgs[0].attachments.len(), 2);
+    assert_eq!(msgs[0].attachments[0].filename, "photo.png");
+    assert_eq!(msgs[0].attachments[0].width, Some(100));
+    assert_eq!(msgs[0].attachments[0].height, Some(200));
+    assert_eq!(msgs[0].attachments[1].filename, "readme.txt");
+    assert_eq!(msgs[0].attachments[1].size_bytes, 50);
+
+    // Verify cascade when message is deleted
+    db.delete_chat_message(user_id).unwrap();
+    assert_eq!(db.list_chat_messages(conv.id).unwrap().len(), 0);
+
+    // Check directly in chat_attachments table that rows were removed
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM chat_attachments", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+
+    // Re-add and verify cascade on conversation delete
+    let user_id2 = db
+        .add_chat_user_with_attachments(conv.id, "Second", pid, "gpt-4", "{}", &new_atts)
+        .unwrap();
+    assert!(user_id2 > 0);
+    let count_before: i64 = conn
+        .query_row("SELECT COUNT(*) FROM chat_attachments", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count_before, 2);
+
+    db.delete_conversation(conv.id).unwrap();
+    let count_after: i64 = conn
+        .query_row("SELECT COUNT(*) FROM chat_attachments", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count_after, 0);
+}
+
+#[test]
+fn m3_topic_mode_count_and_message_references_cascade() {
+    let (_dir, path) = fresh();
+    let (db, _) = Db::open(&path).unwrap();
+    let pid = db
+        .add_provider("P1", "https://api.openai.com", "k", ProviderKind::OpenAI)
+        .unwrap();
+    let topic = db.create_topic().unwrap();
+    assert_eq!(topic.last_mode, ImageMode::Generate);
+    assert_eq!(topic.last_count, 1);
+
+    db.set_topic_selection_ex(topic.id, pid, "dall-e-3", "1024x1024", ImageMode::Edit, 3)
+        .unwrap();
+    let t_updated = db.get_topic(topic.id).unwrap().unwrap();
+    assert_eq!(t_updated.last_mode, ImageMode::Edit);
+    assert_eq!(t_updated.last_count, 3);
+
+    db.set_topic_mode_count(topic.id, ImageMode::Chat, 4)
+        .unwrap();
+    let t_chat = db.get_topic(topic.id).unwrap().unwrap();
+    assert_eq!(t_chat.last_mode, ImageMode::Chat);
+    assert_eq!(t_chat.last_count, 4);
+
+    let sent = SentRequest {
+        provider_id: pid,
+        model_id: "dall-e-3".into(),
+        size: "1024x1024".into(),
+        request_json: "{}".into(),
+    };
+    let refs = vec![
+        ReferenceRecord {
+            role: "reference".into(),
+            local_path: "/tmp/ref1.png".into(),
+            filename: "ref1.png".into(),
+            mime_type: "image/png".into(),
+        },
+        ReferenceRecord {
+            role: "mask".into(),
+            local_path: "/tmp/mask.png".into(),
+            filename: "mask.png".into(),
+            mime_type: "image/png".into(),
+        },
+    ];
+
+    let user_msg_id = db
+        .add_user_message_ex(topic.id, "Edit this image", &sent, ImageMode::Edit, &refs)
+        .unwrap();
+
+    let asst_msg_id = db.add_pending_assistant(topic.id, user_msg_id).unwrap();
+    let asst_res = AssistantResult {
+        status: Status::Success,
+        http_status: Some(200),
+        response_body: Some("{}".into()),
+        error: None,
+        failures: Vec::new(),
+        images: vec![ImageRecord {
+            local_path: "/tmp/out.png".into(),
+            format: "PNG".into(),
+            width: Some(1024),
+            height: Some(1024),
+            source_field: "b64_json".into(),
+            origin: None,
+        }],
+    };
+    db.finish_assistant_ex(asst_msg_id, &asst_res, Some("Here is your edited image!"))
+        .unwrap();
+
+    let msgs = db.list_messages(topic.id).unwrap();
+    assert_eq!(msgs.len(), 2);
+    let u = &msgs[0];
+    assert_eq!(u.id, user_msg_id);
+    assert_eq!(u.mode, ImageMode::Edit);
+    assert_eq!(u.references.len(), 2);
+    assert_eq!(u.references[0].role, "reference");
+    assert_eq!(u.references[0].filename, "ref1.png");
+    assert_eq!(u.references[1].role, "mask");
+    assert_eq!(u.references[1].filename, "mask.png");
+
+    let a = &msgs[1];
+    assert_eq!(a.id, asst_msg_id);
+    assert_eq!(
+        a.assistant_text.as_deref(),
+        Some("Here is your edited image!")
+    );
+    assert_eq!(a.images.len(), 1);
+
+    // Test cascade delete on topic deletion
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let ref_count: i64 = conn
+        .query_row("SELECT count(*) FROM message_references", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ref_count, 2);
+
+    db.delete_topic(topic.id).unwrap();
+    let ref_count_after: i64 = conn
+        .query_row("SELECT count(*) FROM message_references", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ref_count_after, 0);
+}
+
+#[test]
+fn m4_theme_preference_and_global_search() {
+    use imageclient::db::{SearchKind, ThemePreference};
+
+    let (_dir, path) = fresh();
+    let (db, _) = Db::open(&path).unwrap();
+    assert_eq!(db.load_settings().unwrap().ui_theme, ThemePreference::Light);
+
+    for theme in [ThemePreference::Dark, ThemePreference::System] {
+        let mut s = db.load_settings().unwrap();
+        s.ui_theme = theme;
+        db.save_settings(&s).unwrap();
+        assert_eq!(db.load_settings().unwrap().ui_theme, theme);
+    }
+
+    let pid = db
+        .add_provider("P", "https://p", KEY, ProviderKind::OpenAI)
+        .unwrap();
+    let topic = db.create_topic().unwrap();
+    db.set_topic_title(topic.id, "赛博朋克夜景", TitleSource::Manual, None)
+        .unwrap();
+    db.add_user_message(
+        topic.id,
+        "100% 纯手工_霓虹\\城市",
+        &SentRequest {
+            provider_id: pid,
+            model_id: "img".into(),
+            size: "1024x1024".into(),
+            request_json: "{}".into(),
+        },
+    )
+    .unwrap();
+
+    let other_a = db.add_assistant("翻译官", "").unwrap();
+    let conv = db.create_conversation(other_a).unwrap();
+    db.set_conversation_title(conv.id, "架构讨论", TitleSource::Manual, None)
+        .unwrap();
+    db.add_chat_user(conv.id, "聊聊赛博朋克与 Rust 异步", pid, "chat", "{}")
+        .unwrap();
+
+    // Empty query never full-table scans
+    assert!(db.search("   ", 50).unwrap().is_empty());
+
+    // Cross-module search matches both topic title and chat message
+    let both = db.search("赛博朋克", 50).unwrap();
+    assert_eq!(both.len(), 2);
+    assert!(
+        both.iter()
+            .any(|h| h.kind == SearchKind::Topic && h.id == topic.id)
+    );
+    assert!(both.iter().any(|h| {
+        h.kind == SearchKind::Conversation && h.id == conv.id && h.assistant_id == Some(other_a)
+    }));
+
+    // Wildcard escaping: literal `%` and `_` and `\` must NOT match unrelated rows
+    let pct = db.search("100%", 50).unwrap();
+    assert_eq!(pct.len(), 1);
+    assert_eq!(pct[0].kind, SearchKind::Topic);
+    assert!(db.search("%", 50).unwrap().len() == 1);
+    assert!(db.search("___", 50).unwrap().is_empty());
+    assert_eq!(db.search("\\城市", 50).unwrap().len(), 1);
+}
+
+#[allow(dead_code)]
+mod common;
+
+// multimodal-chat-and-image-edit AC-008 / BN-006
+#[test]
+fn m5_chat_retry_late_sql_failure_rolls_back_both_rows() {
+    use imageclient::core::{AppCore, NoopNotifier};
+    let (_dir, path) = fresh();
+    let (db, _) = Db::open(&path).unwrap();
+    let server = common::MockServer::start(vec![(
+        "/responses",
+        common::Reply::json(200, r#"{"output_text":"15×5=75件。"}"#),
+    )]);
+    let pid = db
+        .add_provider("仓库", &server.base, KEY, ProviderKind::OpenAI)
+        .unwrap();
+    db.set_provider_models(pid, &["text".into()]).unwrap();
+    let cid = db.create_conversation(1).unwrap().id;
+    let uid = db
+        .add_chat_user(cid, "12件每天，5天备多少？", pid, "text", "{}")
+        .unwrap();
+    let aid = db.add_chat_pending(cid).unwrap();
+    db.finish_chat(aid, Status::Success, "备60件。", Some(200), None)
+        .unwrap();
+    let original = db.list_chat_messages(cid).unwrap();
+    let peer = rusqlite::Connection::open(&path).unwrap();
+    peer.execute_batch("CREATE TRIGGER stop_reply BEFORE INSERT ON chat_messages WHEN NEW.role='assistant' BEGIN SELECT RAISE(ABORT, '禁止写入回复'); END;").unwrap();
+    let mut app = AppCore::new(db, None, std::sync::Arc::new(NoopNotifier));
+    app.edit_and_resend_chat(uid, "每天改为15件，5天备多少？".into());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.is_chatting() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.poll_jobs();
+    }
+    assert!(
+        app.banner
+            .as_deref()
+            .is_some_and(|s| s.contains("禁止写入回复"))
+    );
+    assert_eq!(app.db.list_chat_messages(cid).unwrap(), original);
+}
+
+#[test]
+fn m5_image_retry_rollback_when_image_link_fails() {
+    use base64::Engine;
+    use imageclient::core::{AppCore, NoopNotifier};
+    let png = base64::engine::general_purpose::STANDARD.encode(common::tiny_png());
+    let srv = common::MockServer::start(vec![(
+        "/images/generations",
+        common::Reply::json(
+            200,
+            &serde_json::json!({"data":[{"b64_json":png}]}).to_string(),
+        ),
+    )]);
+    let (d, path) = fresh();
+    let (db, _) = Db::open(&path).unwrap();
+    let mut settings = db.load_settings().unwrap();
+    settings.image_dir = d.path().join("images").display().to_string();
+    db.save_settings(&settings).unwrap();
+    let pid = db
+        .add_provider("图像服务", &srv.base, KEY, ProviderKind::OpenAI)
+        .unwrap();
+    db.set_provider_models(pid, &["image-test".into()]).unwrap();
+    let t = db.create_topic().unwrap();
+    let uid = db
+        .add_user_message(
+            t.id,
+            "蓝色物流箱图标",
+            &SentRequest {
+                provider_id: pid,
+                model_id: "image-test".into(),
+                size: "1024x1024".into(),
+                request_json: "{}".into(),
+            },
+        )
+        .unwrap();
+    let id = db.add_pending_assistant(t.id, uid).unwrap();
+    db.finish_assistant_ex(
+        id,
+        &AssistantResult {
+            status: Status::Success,
+            http_status: Some(200),
+            response_body: None,
+            error: None,
+            failures: vec![],
+            images: vec![],
+        },
+        Some("蓝色物流箱。"),
+    )
+    .unwrap();
+    let before = db.list_messages(t.id).unwrap();
+    let peer = rusqlite::Connection::open(&path).unwrap();
+    peer.execute_batch("CREATE TRIGGER abort_links BEFORE INSERT ON message_images BEGIN SELECT RAISE(ABORT, '关联失败'); END;").unwrap();
+    let mut app = AppCore::new(db, None, std::sync::Arc::new(NoopNotifier));
+    app.edit_and_retry_image(uid, "橙色物流箱图标".into());
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.is_generating() {
+        assert!(std::time::Instant::now() < limit);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.poll_jobs();
+    }
+    assert_eq!(srv.recorded().len(), 1);
+    assert_eq!(app.db.list_messages(t.id).unwrap(), before);
+    assert!(
+        app.banner
+            .as_deref()
+            .is_some_and(|s| s.contains("关联失败"))
+    );
+    assert!(
+        std::fs::read_dir(settings.image_dir)
+            .unwrap()
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
+fn m5_pair_fork_preserves_each_provider_and_checks_cutoff() {
+    let (_dir, path) = fresh();
+    let (db, _) = Db::open(&path).unwrap();
+    let c = db.create_conversation(1).unwrap().id;
+    let mut end = 0;
+    for (p, m, q, a) in [
+        (11, "orders", "交期7天，日均12件，需求量？", "84件。"),
+        (12, "inventory", "再加两天安全库存呢？", "合计108件。"),
+    ] {
+        db.add_chat_user(c, q, p, m, "{}").unwrap();
+        end = db.add_chat_pending(c).unwrap();
+        db.finish_chat_ex(
+            end,
+            Status::Success,
+            a,
+            Some(200),
+            None,
+            "按需求天数计算",
+            Some("计算完成"),
+            Some(18),
+            Some(8),
+        )
+        .unwrap();
+        db.set_conversation_model(c, p, m).unwrap();
+    }
+    let fork = db.fork_conversation_up_to(c, end).unwrap();
+    let peer = rusqlite::Connection::open(path).unwrap();
+    let provider = |id: i64| {
+        peer.query_row(
+            "SELECT provider_id FROM chat_messages WHERE conversation_id=?1 ORDER BY id LIMIT 1",
+            [id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(provider(fork.id), provider(c));
+    let copied = db.list_chat_messages(fork.id).unwrap();
+    assert_eq!(copied[1].response_body.as_deref(), Some("计算完成"));
+    assert_eq!(copied[1].input_tokens, Some(18));
+    assert!(db.fork_conversation_up_to(c, copied[1].id).is_err());
+    let topic = db.create_topic().unwrap();
+    assert!(db.fork_topic_up_to(topic.id, 9999).is_err());
+}
+
+#[test]
+fn m5_pair_fork_detaches_image_reply_if_user_deleted() {
+    let (_dir, path) = fresh();
+    let (db, _) = Db::open(&path).unwrap();
+    let tid = db.create_topic().unwrap().id;
+    let uid = db
+        .add_user_message(
+            tid,
+            "仓储区图标",
+            &SentRequest {
+                provider_id: 11,
+                model_id: "sign".into(),
+                size: "1024x1024".into(),
+                request_json: "{}".into(),
+            },
+        )
+        .unwrap();
+    let aid = db.add_pending_assistant(tid, uid).unwrap();
+    db.delete_image_message(uid).unwrap();
+    let fork = db.fork_topic_up_to(tid, aid).unwrap();
+    for id in [tid, fork.id] {
+        let messages = db.list_messages(id).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].parent_id, None);
+    }
+}
+
+#[test]
+fn m5_topic_state_partial_selection_and_fork_keep_options() {
+    let (_dir, path) = fresh();
+    let (db, _) = Db::open(&path).unwrap();
+    let id = db.create_topic().unwrap().id;
+    db.set_topic_mode_count(id, ImageMode::Edit, 3).unwrap();
+    db.set_topic_selection(id, 1, "sign", "2048x2048").unwrap();
+    let topic = db.get_topic(id).unwrap().unwrap();
+    assert_eq!((topic.last_mode, topic.last_count), (ImageMode::Edit, 3));
+    let peer = rusqlite::Connection::open(&path).unwrap();
+    let key = |id: i64| format!("image_carry_context:{id}");
+    peer.execute(
+        "INSERT INTO preferences(key,value) VALUES(?1,'0')",
+        [key(id)],
+    )
+    .unwrap();
+    let uid = db
+        .add_user_message(
+            id,
+            "冷藏区标识",
+            &SentRequest {
+                provider_id: 1,
+                model_id: "sign".into(),
+                size: "2048x2048".into(),
+                request_json: "{}".into(),
+            },
+        )
+        .unwrap();
+    let aid = db.add_pending_assistant(id, uid).unwrap();
+    let fork = db.fork_topic_up_to(id, aid).unwrap();
+    let off = |id: i64| {
+        peer.query_row(
+            "SELECT EXISTS(SELECT 1 FROM preferences WHERE key=?1 AND value='0')",
+            [key(id)],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    assert!(off(fork.id));
+    db.delete_topic(fork.id).unwrap();
+    assert!(!off(fork.id));
+    assert!(off(id));
 }

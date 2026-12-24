@@ -3,7 +3,10 @@ use super::{Confirm, ImagerView, theme::*};
 use crate::{
     api,
     core::{Fetch, ModelsPurpose, Page, SettingsTab},
-    db::{DEFAULT_IMAGE_DIR, ProviderKind, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN},
+    db::{
+        CmdQBehavior, DEFAULT_IMAGE_DIR, ProviderKind, ThemePreference, UI_FONT_SIZE_MAX,
+        UI_FONT_SIZE_MIN,
+    },
     storage,
     title::DEFAULT_TITLE_PROMPT,
 };
@@ -25,6 +28,7 @@ pub struct SettingsPageState {
     pub textareas: HashMap<String, Entity<TextareaState>>,
     pub editing_provider: Option<i64>,
     pub editing_assistant: Option<i64>,
+    pub assistant_param_error: Option<String>,
     pub provider_dialog: bool,
     pub provider_error: Option<String>,
     pub font_filter: String,
@@ -92,14 +96,14 @@ fn row() -> Div {
         .gap(px(8.))
         .flex_none()
 }
-fn card() -> Div {
+fn card(cx: &gpui::App) -> Div {
     column()
         .flex_none()
         .p(px(16.))
-        .bg(color(CHAT_BG))
+        .bg(surface(CHAT_BG, cx))
         .rounded(px(CARD_RADIUS))
         .border_1()
-        .border_color(color(BORDER_LIGHT))
+        .border_color(surface(BORDER_LIGHT, cx))
 }
 fn heading(label: impl Into<gpui::SharedString>) -> Div {
     div()
@@ -141,6 +145,9 @@ impl SettingsPageState {
                     "font-filter" => "搜索字体",
                     "image-dir" => DEFAULT_IMAGE_DIR,
                     "new-name" => "请输入名称",
+                    "assistant-temperature" => "默认（0.0–2.0）",
+                    "assistant-max-tokens" => "默认（64–128000）",
+                    "assistant-history-limit" => "不限（1–100 轮）",
                     _ => "",
                 })
                 .default_value(initial.to_owned())
@@ -194,6 +201,68 @@ impl SettingsPageState {
                                 }) {
                                     a.name = value;
                                     let id = a.id;
+                                    core.save_assistant(id);
+                                }
+                            }
+                            "assistant-temperature"
+                            | "assistant-max-tokens"
+                            | "assistant-history-limit" => {
+                                let trimmed = value.trim();
+                                let Some(a) = core.assistants.iter_mut().find(|a| {
+                                    Some(a.id) == v.settings_state.editing_assistant
+                                        && Some(a.id) == core.settings_assistant
+                                }) else {
+                                    return;
+                                };
+                                let id = a.id;
+                                let err = match key {
+                                    "assistant-temperature" => {
+                                        if trimmed.is_empty() {
+                                            a.temperature = None;
+                                            None
+                                        } else {
+                                            match trimmed.parse::<f64>() {
+                                                Ok(t) if (0.0..=2.0).contains(&t) => {
+                                                    a.temperature = Some(t);
+                                                    None
+                                                }
+                                                _ => Some("温度需为 0.0 至 2.0 之间的数字".into()),
+                                            }
+                                        }
+                                    }
+                                    "assistant-max-tokens" => {
+                                        if trimmed.is_empty() {
+                                            a.max_tokens = None;
+                                            None
+                                        } else {
+                                            match trimmed.parse::<u32>() {
+                                                Ok(m) if (64..=128_000).contains(&m) => {
+                                                    a.max_tokens = Some(m);
+                                                    None
+                                                }
+                                                _ => {
+                                                    Some("最大输出需为 64 至 128000 的整数".into())
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        if trimmed.is_empty() {
+                                            a.history_limit = None;
+                                            None
+                                        } else {
+                                            match trimmed.parse::<u32>() {
+                                                Ok(h) if (1..=100).contains(&h) => {
+                                                    a.history_limit = Some(h);
+                                                    None
+                                                }
+                                                _ => Some("历史轮数需为 1 至 100 的整数".into()),
+                                            }
+                                        }
+                                    }
+                                };
+                                v.settings_state.assistant_param_error = err.clone();
+                                if err.is_none() {
                                     core.save_assistant(id);
                                 }
                             }
@@ -347,6 +416,12 @@ fn sync_editors(v: &mut ImagerView, w: &mut Window, cx: &mut Context<ImagerView>
             if let Some(a) = core.assistants.iter().find(|a| Some(a.id) == assistant) {
                 state.bind("assistant-name", &a.name, w, cx);
                 state.bind_prompt("system-prompt", &a.system_prompt, w, cx);
+                let temp = a.temperature.map(|v| format!("{v}")).unwrap_or_default();
+                let max_t = a.max_tokens.map(|v| v.to_string()).unwrap_or_default();
+                let hist = a.history_limit.map(|v| v.to_string()).unwrap_or_default();
+                state.bind("assistant-temperature", &temp, w, cx);
+                state.bind("assistant-max-tokens", &max_t, w, cx);
+                state.bind("assistant-history-limit", &hist, w, cx);
             }
         }
     }
@@ -379,9 +454,9 @@ pub fn render(v: &mut ImagerView, window: &mut Window, cx: &mut Context<ImagerVi
         .gap(px(6.))
         .px(px(10.))
         .py(px(18.))
-        .bg(color(PANEL_BG))
+        .bg(surface(PANEL_BG, cx))
         .border_r_1()
-        .border_color(color(BORDER))
+        .border_color(surface(BORDER, cx))
         .children(TABS.into_iter().map(|(target, id, label)| {
             control_button(id)
                 .ghost()
@@ -410,7 +485,7 @@ pub fn render(v: &mut ImagerView, window: &mut Window, cx: &mut Context<ImagerVi
         .min_w_0()
         .h_full()
         .flex()
-        .bg(color(GROUPED_BG))
+        .bg(surface(GROUPED_BG, cx))
         .child(nav);
     let body = match tab {
         SettingsTab::Preferences => preferences(v, cx),
@@ -510,7 +585,7 @@ fn preferences(v: &ImagerView, cx: &mut Context<ImagerView>) -> Div {
                 cx.notify();
             }))
     };
-    let directory = card()
+    let directory = card(cx)
         .child(heading("图片保存目录"))
         .child(
             row()
@@ -541,8 +616,24 @@ fn preferences(v: &ImagerView, cx: &mut Context<ImagerView>) -> Div {
             .truncate(),
         );
     let slider = state.font_slider.as_ref().expect("preferences slider");
-    let appearance = card()
+    let current_theme = settings.ui_theme;
+    let theme_buttons = row().children(ThemePreference::ALL.into_iter().map(|pref| {
+        let id = match pref {
+            ThemePreference::Light => "theme-light",
+            ThemePreference::Dark => "theme-dark",
+            ThemePreference::System => "theme-system",
+        };
+        button(id, pref.label())
+            .selected(current_theme == pref)
+            .on_click(cx.listener(move |v, _, w, cx| {
+                v.core.set_theme(pref);
+                v.sync_theme_with_window(w, cx);
+                cx.notify();
+            }))
+    }));
+    let appearance = card(cx)
         .child(heading("外观"))
+        .child(field("主题模式", theme_buttons))
         .child(field(
             "界面字号",
             row()
@@ -619,11 +710,29 @@ fn preferences(v: &ImagerView, cx: &mut Context<ImagerView>) -> Div {
                 }));
             d.child(state.input("font-filter", "搜索字体")).child(list)
         });
+    let current_cmd_q = settings.cmd_q_behavior;
+    let cmd_q_buttons = row().children(CmdQBehavior::ALL.into_iter().map(|behavior| {
+        let id = match behavior {
+            CmdQBehavior::HideToTray => "cmd-q-hide",
+            CmdQBehavior::Quit => "cmd-q-quit",
+        };
+        button(id, behavior.label())
+            .selected(current_cmd_q == behavior)
+            .on_click(cx.listener(move |v, _, _, cx| {
+                v.core.set_cmd_q_behavior(behavior);
+                cx.notify();
+            }))
+    }));
+    let behavior_card = card(cx)
+        .child(heading("应用行为"))
+        .child(field("Cmd+Q 行为", cmd_q_buttons))
+        .child(hint("最小化到菜单栏后可通过右上角菜单栏图标恢复窗口或退出"));
     column()
         .flex_none()
         .child(heading("偏好设置"))
         .child(directory)
         .child(appearance)
+        .child(behavior_card)
 }
 
 fn fetch_error(error: &str) -> String {
@@ -699,7 +808,7 @@ fn title_settings(v: &mut ImagerView, cx: &mut Context<ImagerView>) -> Div {
             menu.scrollable(true).max_h(px(280.))
         },
     );
-    let mut models = card().child(field("标题供应商", picker));
+    let mut models = card(cx).child(field("标题供应商", picker));
     if let Some(id) = current.filter(|_| !disabled && provider.is_some()) {
         if !v.core.title_fetch.contains_key(&id) {
             v.core.fetch_models(id, ModelsPurpose::Title);
@@ -763,7 +872,7 @@ fn title_settings(v: &mut ImagerView, cx: &mut Context<ImagerView>) -> Div {
             models = models.child(div().text_color(color(ERROR)).child(fetch_error(error)));
         }
     }
-    let prompt = card()
+    let prompt = card(cx)
         .child(
             row().justify_between().child(heading("标题提示词")).child(
                 button("reset-title", "恢复默认")
@@ -881,7 +990,7 @@ fn entity_list(v: &ImagerView, providers: bool, cx: &mut Context<ImagerView>) ->
         .h_full()
         .px(px(12.))
         .py(px(18.))
-        .bg(color(CHAT_BG))
+        .bg(surface(CHAT_BG, cx))
         .border_r_1()
         .border_color(color(BORDER_LIGHT))
         .child(heading(title))
@@ -933,7 +1042,7 @@ fn assistant_detail(v: &ImagerView, cx: &mut Context<ImagerView>) -> Div {
                 }),
         )
         .child(
-            card()
+            card(cx)
                 .child(heading("名称"))
                 .child(state.input("assistant-name", "助手名称"))
                 .when(
@@ -948,10 +1057,58 @@ fn assistant_detail(v: &ImagerView, cx: &mut Context<ImagerView>) -> Div {
                 .child(
                     Textarea::new(&state.textareas["system-prompt"])
                         .aria_label("系统提示词")
-                        .h(px(264.))
+                        .h(px(200.))
                         .w_full(),
                 ),
         )
+        .child({
+            let current_effort = a.reasoning_effort.clone();
+            let effort_buttons = row().children(
+                [
+                    (None, "reasoning-none", "默认"),
+                    (Some("low"), "reasoning-low", "low"),
+                    (Some("medium"), "reasoning-medium", "medium"),
+                    (Some("high"), "reasoning-high", "high"),
+                ]
+                .into_iter()
+                .map(|(val, btn_id, label)| {
+                    let selected = current_effort.as_deref() == val;
+                    button(btn_id, label)
+                        .selected(selected)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(a) = v.core.assistants.iter_mut().find(|a| a.id == id) {
+                                a.reasoning_effort = val.map(String::from);
+                                v.core.save_assistant(id);
+                                cx.notify();
+                            }
+                        }))
+                }),
+            );
+            card(cx)
+                .child(heading("模型参数"))
+                .child(field(
+                    "温度",
+                    div()
+                        .debug_selector(|| "assistant-temperature".into())
+                        .child(state.input("assistant-temperature", "温度")),
+                ))
+                .child(field(
+                    "最大输出",
+                    div()
+                        .debug_selector(|| "assistant-max-tokens".into())
+                        .child(state.input("assistant-max-tokens", "最大输出 Token")),
+                ))
+                .child(field(
+                    "历史轮数",
+                    div()
+                        .debug_selector(|| "assistant-history-limit".into())
+                        .child(state.input("assistant-history-limit", "历史携带轮数")),
+                ))
+                .child(field("推理强度", effort_buttons))
+                .when_some(state.assistant_param_error.as_ref(), |d, err| {
+                    d.child(div().text_color(color(ERROR)).child(err.clone()))
+                })
+        })
 }
 
 fn provider_fields(
@@ -961,39 +1118,45 @@ fn provider_fields(
     cx: &mut Context<ImagerView>,
 ) -> Div {
     let state = &v.settings_state;
-    let (name, url, key, openai, claude) = if id.is_some() {
+    let (name, url, key, openai, openai_chat, claude) = if id.is_some() {
         (
             "provider-name",
             "provider-url",
             "provider-key",
             "provider-openai",
+            "provider-openai-chat",
             "provider-claude",
         )
     } else {
-        ("new-name", "new-url", "new-key", "new-openai", "new-claude")
+        (
+            "new-name",
+            "new-url",
+            "new-key",
+            "new-openai",
+            "new-openai-chat",
+            "new-claude",
+        )
     };
     let kinds = row().children(ProviderKind::ALL.into_iter().map(|target| {
-        button(
-            if target == ProviderKind::OpenAI {
-                openai
-            } else {
-                claude
-            },
-            target.label(),
-        )
-        .selected(kind == target)
-        .on_click(cx.listener(move |v, _, _, cx| {
-            if let Some(id) = id {
-                if let Some(p) = v.core.providers.iter_mut().find(|p| p.id == id) {
-                    p.kind = target;
-                    v.core.title_fetch.remove(&id);
-                    v.core.save_provider(id);
+        let btn_id = match target {
+            ProviderKind::OpenAI => openai,
+            ProviderKind::OpenAIChat => openai_chat,
+            ProviderKind::Anthropic => claude,
+        };
+        button(btn_id, target.label())
+            .selected(kind == target)
+            .on_click(cx.listener(move |v, _, _, cx| {
+                if let Some(id) = id {
+                    if let Some(p) = v.core.providers.iter_mut().find(|p| p.id == id) {
+                        p.kind = target;
+                        v.core.title_fetch.remove(&id);
+                        v.core.save_provider(id);
+                    }
+                } else if let Some(draft) = &mut v.core.new_provider {
+                    draft.kind = target;
                 }
-            } else if let Some(draft) = &mut v.core.new_provider {
-                draft.kind = target;
-            }
-            cx.notify();
-        }))
+                cx.notify();
+            }))
     }));
     column()
         .flex_none()
@@ -1066,19 +1229,22 @@ fn provider_detail(v: &ImagerView, cx: &mut Context<ImagerView>) -> Div {
         .child(button("delete-provider", "删除供应商").danger().on_click(
             cx.listener(move |v, _, _, cx| v.open_confirm(Confirm::DeleteProvider(id), cx)),
         ));
-    let connection = card().child(provider_fields(v, Some(id), p.kind, cx)).when(
-        !p.base_url.trim().is_empty(),
-        |d| {
+    let connection = card(cx)
+        .child(provider_fields(v, Some(id), p.kind, cx))
+        .when(!p.base_url.trim().is_empty(), |d| {
             let endpoints: &[(&str, &str)] = match p.kind {
                 ProviderKind::OpenAI => &[("生图", "/images/generations"), ("聊天", "/responses")],
+                ProviderKind::OpenAIChat => &[
+                    ("生图", "/images/generations"),
+                    ("聊天", "/chat/completions"),
+                ],
                 ProviderKind::Anthropic => &[("聊天", "/messages")],
             };
             d.children(endpoints.iter().map(|(name, path)| {
                 hint(format!("{name}  {}", api::join_url(&p.base_url, path))).whitespace_normal()
             }))
-        },
-    );
-    let models = card()
+        });
+    let models = card(cx)
         .child(
             row()
                 .justify_between()
@@ -1432,7 +1598,7 @@ pub fn render_modals(
         .p(px(20.))
         .rounded(px(CARD_RADIUS))
         .shadow_lg()
-        .bg(color(CHAT_BG))
+        .bg(surface(CHAT_BG, cx))
         .role(gpui::Role::Dialog)
         .aria_label(title.clone())
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())

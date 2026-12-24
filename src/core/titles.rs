@@ -38,7 +38,15 @@ impl AppCore {
                 .ok()?
                 .into_iter()
                 .find(|m| m.role == Role::User)
-                .map(|m| m.content),
+                .map(|m| {
+                    if m.content.trim().is_empty()
+                        && let Some(first) = m.attachments.first()
+                    {
+                        first.filename.clone()
+                    } else {
+                        m.content
+                    }
+                }),
         }
     }
 

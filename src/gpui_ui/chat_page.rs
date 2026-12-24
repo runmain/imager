@@ -1,17 +1,22 @@
 //! 助手和对话由 Core 选择；聊天页只保留当前消息流的排版与滚动状态。
-use super::{GroupScope, ImagerView, markdown, sidebar_groups, theme::*};
+use super::{GroupScope, ImagerView, image_page, markdown, sidebar_groups, theme::*};
 use crate::core::{AppCore, Page, SettingsTab, TalkTab};
-use crate::db::{Assistant, ChatMessage, Role, Status};
+use crate::db::{Assistant, ChatAttachment, ChatMessage, Role, Status};
+use crate::storage::AttachmentKind;
 use gpui::{
-    Anchor, AnyElement, Div, FontWeight, ScrollHandle, Window, div, point, prelude::*, px, relative,
+    Anchor, AnyElement, Div, Entity, Focusable, FontWeight, RenderImage, ScrollHandle, Window, div,
+    img, point, prelude::*, px, relative,
 };
 use gpui_component::{
-    ActiveTheme, IconName, Sizable,
-    button::Button,
+    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
+    button::{Button, ButtonVariants},
+    input::{Textarea, TextareaState},
     menu::{DropdownMenu, PopupMenuItem},
     scroll::ScrollableElement,
     spinner::Spinner,
 };
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct ChatPageState {
@@ -19,8 +24,46 @@ pub struct ChatPageState {
     pub message_scroll: ScrollHandle,
     pub last_stream_len: usize,
     pub last_conversation: Option<i64>,
+    pub thinking_open: HashSet<i64>,
+    pub raw_open: HashSet<i64>,
+    pub editing_message: Option<(i64, Entity<TextareaState>)>,
+    pub attachment_images: HashMap<String, image_page::ImageResource>,
+    pub inline_images: markdown::InlineImageCache,
     last_message: Option<(i64, Status)>,
     following: bool,
+}
+
+impl ChatPageState {
+    pub(super) fn contains_image(&self, image: &Arc<RenderImage>) -> bool {
+        self.attachment_images.values().any(|r| {
+            matches!(r, image_page::ImageResource::Ready(cached) if Arc::ptr_eq(cached, image))
+        }) || self.inline_images.entries.values().any(|(_, r)| {
+            matches!(r, image_page::ImageResource::Ready(cached) if Arc::ptr_eq(cached, image))
+        })
+    }
+
+    fn resolve_attachment_image(&mut self, path: &str) -> Option<Arc<RenderImage>> {
+        if let Some(res) = self.attachment_images.get(path) {
+            return match res {
+                image_page::ImageResource::Ready(img) => Some(img.clone()),
+                _ => None,
+            };
+        }
+        match image_page::decode_image(path, true) {
+            Ok((render, _)) => {
+                self.attachment_images.insert(
+                    path.to_owned(),
+                    image_page::ImageResource::Ready(render.clone()),
+                );
+                Some(render)
+            }
+            Err(err) => {
+                self.attachment_images
+                    .insert(path.to_owned(), image_page::ImageResource::Failed(err));
+                None
+            }
+        }
+    }
 }
 
 pub fn render(
@@ -28,6 +71,21 @@ pub fn render(
     window: &mut Window,
     cx: &mut Context<ImagerView>,
 ) -> AnyElement {
+    let preview_img = view.viewer.as_ref().and_then(|v| v.image.clone());
+    if view.chat_state.last_conversation != view.core.current_conversation {
+        for (_, res) in view.chat_state.attachment_images.drain() {
+            if let image_page::ImageResource::Ready(image) = res
+                && !preview_img
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &image))
+            {
+                cx.drop_image(image, Some(window));
+            }
+        }
+        view.chat_state
+            .inline_images
+            .clear(preview_img.as_ref(), window, cx);
+    }
     let core = &view.core;
     let assistant = core
         .assistants
@@ -52,9 +110,9 @@ pub fn render(
                 .flex_none()
                 .w(px(240.))
                 .h_full()
-                .bg(color(PANEL_BG))
+                .bg(surface(PANEL_BG, cx))
                 .border_r_1()
-                .border_color(color(BORDER))
+                .border_color(surface(BORDER, cx))
                 .child(tabs(core.talk_tab, cx))
                 .child(sidebar),
         )
@@ -233,9 +291,46 @@ fn header(core: &AppCore, name: &str, cx: &Context<ImagerView>) -> Div {
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_color(color(MUTED))
+                .text_color(surface(MUTED, cx))
                 .text_size(px(12.))
                 .child(format!("助手 · {name}")),
+        )
+        .child(
+            Button::new("chat-export-md")
+                .debug_selector(|| "chat-export-md".into())
+                .label("导出")
+                .small()
+                .ghost()
+                .tooltip("导出当前对话为 Markdown")
+                .disabled(core.current_conversation.is_none())
+                .on_click(cx.listener(|v, _, _, cx| {
+                    let default_name = v
+                        .core
+                        .conversations
+                        .iter()
+                        .find(|c| Some(c.id) == v.core.current_conversation)
+                        .map_or("conversation.md".to_owned(), |c| format!("{}.md", c.title));
+                    let pick = cx.background_executor().spawn(async move {
+                        rfd::FileDialog::new()
+                            .add_filter("Markdown", &["md"])
+                            .set_file_name(&default_name)
+                            .save_file()
+                    });
+                    cx.spawn(async move |view, cx| {
+                        if let Some(path) = pick.await {
+                            let _ = view.update(cx, |v, cx| {
+                                match v.core.export_current_conversation(&path) {
+                                    Ok(()) => v.show_toast("已导出 Markdown", cx),
+                                    Err(err) => {
+                                        v.core.report(err);
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        }
+                    })
+                    .detach();
+                })),
         )
         .child(model_picker(core, cx))
 }
@@ -331,18 +426,44 @@ fn content<'a>(core: &'a AppCore, message: &'a ChatMessage) -> &'a str {
     &message.content
 }
 
+fn thinking_content<'a>(core: &'a AppCore, message: &'a ChatMessage) -> &'a str {
+    if message.status == Status::Pending
+        && let Some(delta) = core.streaming_thinking.get(&message.id)
+    {
+        return delta;
+    }
+    &message.thinking
+}
+
+fn format_raw_json(raw: &str) -> String {
+    const LIMIT: usize = 20_000;
+    let pretty = (raw.len() <= LIMIT * 4)
+        .then(|| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .flatten()
+        .and_then(|v| serde_json::to_string_pretty(&v).ok());
+    let text = pretty.as_deref().unwrap_or(raw);
+    if let Some((end, _)) = text.char_indices().nth(LIMIT) {
+        format!("{}\n…（已截断）", &text[..end])
+    } else {
+        text.to_owned()
+    }
+}
+
 impl ChatPageState {
     fn follow_tail(&mut self, core: &AppCore, window: &Window, cx: &Context<ImagerView>) {
         let last = core.chat_messages.last();
         let key = last.map(|m| (m.id, m.status));
-        let len = last
-            .filter(|m| m.status == Status::Pending)
-            .map_or(0, |m| content(core, m).len());
+        let len = last.filter(|m| m.status == Status::Pending).map_or(0, |m| {
+            content(core, m).len() + thinking_content(core, m).len()
+        });
         let switched = self.last_conversation != core.current_conversation;
         let changed = switched || key != self.last_message || len > self.last_stream_len;
         if switched {
             self.markdown_cache = markdown::Cache::default();
             self.message_scroll.set_offset(Default::default());
+            self.thinking_open.clear();
+            self.raw_open.clear();
+            self.editing_message = None;
         }
         if last.is_none() {
             self.following = false;
@@ -423,7 +544,11 @@ fn messages(
             )
             .into_any_element();
     }
-    let mut model = None;
+    let busy = core
+        .current_conversation
+        .is_some_and(|c| core.chatting.contains(&c));
+    let mut previous_user = None;
+    let editing = state.editing_message.clone();
     div()
         .id("chat-messages")
         .flex_1()
@@ -440,10 +565,12 @@ fn messages(
                 .px(px(24.))
                 .py(px(16.))
                 .children(core.chat_messages.iter().map(|message| {
+                    let id = message.id;
                     let body = content(core, message);
+                    let thinking = thinking_content(core, message);
                     let user = message.role == Role::User;
                     let mut row = div()
-                        .id(("chat-message", message.id as u64))
+                        .id(("chat-message", id as u64))
                         .flex()
                         .flex_col()
                         .w_full()
@@ -451,61 +578,527 @@ fn messages(
                         .gap(px(6.))
                         .mb(px(16.));
                     if user {
-                        model = message.model_id.as_deref();
-                        row = row.items_end().child(
-                            div()
-                                .max_w(relative(0.75))
-                                .min_w_0()
-                                .px(px(14.))
-                                .py(px(10.))
-                                .bg(color(USER_BUBBLE))
-                                .rounded(px(CARD_RADIUS))
-                                .line_height(relative(1.6))
-                                .child(body.to_owned()),
-                        );
+                        previous_user = Some(message);
+                        let is_editing = editing.as_ref().filter(|(eid, _)| *eid == id);
+                        if let Some((_, editor)) = is_editing {
+                            let editor_save = editor.clone();
+                            row = row.items_end().child(
+                                div()
+                                    .w(relative(0.75))
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .p(px(12.))
+                                    .bg(color(CHAT_BG))
+                                    .border_1()
+                                    .border_color(color(ACCENT))
+                                    .rounded(px(CARD_RADIUS))
+                                    .child(
+                                        div().debug_selector(|| "chat-edit-input".into()).child(
+                                            Textarea::new(editor)
+                                                .aria_label("编辑消息")
+                                                .w_full()
+                                                .min_h(px(72.)),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_end()
+                                            .gap(px(8.))
+                                            .child(
+                                                Button::new("chat-edit-cancel")
+                                                    .debug_selector(|| "chat-edit-cancel".into())
+                                                    .label("取消")
+                                                    .small()
+                                                    .ghost()
+                                                    .on_click(cx.listener(|v, _, _, cx| {
+                                                        v.chat_state.editing_message = None;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("chat-edit-save")
+                                                    .debug_selector(|| "chat-edit-save".into())
+                                                    .label("保存并重发")
+                                                    .small()
+                                                    .primary()
+                                                    .disabled(busy)
+                                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                                        let text = editor_save
+                                                            .read(cx)
+                                                            .value()
+                                                            .to_string();
+                                                        if text.trim().is_empty() {
+                                                            v.core.report("内容不能为空");
+                                                            cx.notify();
+                                                            return;
+                                                        }
+                                                        v.chat_state.editing_message = None;
+                                                        v.core.edit_and_resend_chat(id, text);
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ),
+                            );
+                        } else {
+                            row = row.items_end();
+                            if !message.attachments.is_empty() {
+                                row = row.child(render_user_attachments(
+                                    &message.attachments,
+                                    state,
+                                    cx,
+                                ));
+                            }
+                            if !body.is_empty() {
+                                row = row.child(
+                                    div()
+                                        .max_w(relative(0.75))
+                                        .min_w_0()
+                                        .px(px(14.))
+                                        .py(px(10.))
+                                        .bg(surface(USER_BUBBLE, cx))
+                                        .rounded(px(CARD_RADIUS))
+                                        .line_height(relative(1.6))
+                                        .child(body.to_owned()),
+                                );
+                            }
+                            let mut actions = div().flex().items_center().gap(px(4.));
+                            if !body.is_empty() {
+                                actions = actions.child(
+                                    icon_button(
+                                        "chat-copy-message",
+                                        IconName::Copy,
+                                        "复制消息",
+                                        cx,
+                                    )
+                                    .debug_selector(|| "chat-copy-message".into())
+                                    .on_click(cx.listener(
+                                        move |v, _, _, cx| {
+                                            if let Some(m) =
+                                                v.core.chat_messages.iter().find(|m| m.id == id)
+                                            {
+                                                v.copy_text(
+                                                    content(&v.core, m).to_owned(),
+                                                    "已复制",
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    )),
+                                );
+                            }
+                            let initial_text = body.to_owned();
+                            actions = actions
+                                .child(
+                                    icon_button(
+                                        ("chat-edit", id as u64),
+                                        gpui_kit_assets::IconName::SquarePen,
+                                        "编辑并重发",
+                                        cx,
+                                    )
+                                    .debug_selector(move || format!("chat-edit-{id}"))
+                                    .disabled(busy)
+                                    .on_click(cx.listener(
+                                        move |v, _, window, cx| {
+                                            let initial = initial_text.clone();
+                                            let editor = cx.new(|cx| {
+                                                TextareaState::new(window, cx)
+                                                    .rows(3)
+                                                    .default_value(initial)
+                                            });
+                                            editor.focus_handle(cx).focus(window, cx);
+                                            v.chat_state.editing_message = Some((id, editor));
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    icon_button(
+                                        ("chat-retry-u", id as u64),
+                                        gpui_kit_assets::IconName::RotateCcw,
+                                        "重试",
+                                        cx,
+                                    )
+                                    .debug_selector(move || format!("chat-retry-{id}"))
+                                    .disabled(busy)
+                                    .on_click(cx.listener(
+                                        move |v, _, _, cx| {
+                                            v.core.retry_chat_user(id);
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    icon_button(
+                                        ("chat-del-u", id as u64),
+                                        IconName::Delete,
+                                        "删除消息",
+                                        cx,
+                                    )
+                                    .debug_selector(|| "chat-delete-message".into())
+                                    .disabled(busy)
+                                    .on_click(cx.listener(
+                                        move |v, _, _, cx| {
+                                            v.core.delete_chat_message(id);
+                                            cx.notify();
+                                        },
+                                    )),
+                                );
+                            row = row.child(actions);
+                        }
                     } else {
+                        let parent = previous_user
+                            .take()
+                            .filter(|u| message.reply_to == Some(u.id));
+                        let last_user_request = parent.and_then(|u| u.request_json.as_deref());
+                        let model = parent.and_then(|u| u.model_id.as_deref());
                         let label = message.model_id.as_deref().or(model).unwrap_or("助手");
                         row = row.child(reply_header(label, &message.created_at));
+                        if !thinking.is_empty() {
+                            let expanded = state.thinking_open.contains(&id);
+                            let header_label = if message.status == Status::Pending {
+                                "思考中…"
+                            } else {
+                                "思考过程"
+                            };
+                            let mut box_el = div()
+                                .w_full()
+                                .min_w_0()
+                                .rounded(px(CARD_RADIUS))
+                                .bg(color(CODE_BG))
+                                .border_1()
+                                .border_color(color(BORDER_LIGHT))
+                                .child(
+                                    Button::new(("thinking-toggle", id as u64))
+                                        .debug_selector(|| "chat-thinking-toggle".into())
+                                        .ghost()
+                                        .w_full()
+                                        .h(px(30.))
+                                        .px(px(12.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .w_full()
+                                                .text_size(px(12.))
+                                                .text_color(color(MUTED))
+                                                .child(
+                                                    Icon::new(if expanded {
+                                                        IconName::ChevronDown
+                                                    } else {
+                                                        IconName::ChevronRight
+                                                    })
+                                                    .size(px(13.)),
+                                                )
+                                                .child(header_label),
+                                        )
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            if !v.chat_state.thinking_open.remove(&id) {
+                                                v.chat_state.thinking_open.insert(id);
+                                            }
+                                            cx.notify();
+                                        })),
+                                );
+                            if expanded {
+                                box_el = box_el.child(
+                                    div()
+                                        .debug_selector(|| "chat-thinking-body".into())
+                                        .px(px(14.))
+                                        .pb(px(10.))
+                                        .text_size(px(12.))
+                                        .text_color(color(MUTED))
+                                        .line_height(relative(1.55))
+                                        .whitespace_normal()
+                                        .child(thinking.to_owned()),
+                                );
+                            }
+                            row = row.child(box_el);
+                        }
                         if !body.is_empty() {
-                            let blocks = state.markdown_cache.get(message.id, body);
+                            let blocks = state.markdown_cache.get(id, body);
+                            let cache_dir = core.db.attachments_dir();
                             row = row.child(
                                 div()
                                     .w_full()
                                     .min_w_0()
-                                    .bg(color(ASSISTANT_BUBBLE))
+                                    .bg(surface(ASSISTANT_BUBBLE, cx))
                                     .border_1()
-                                    .border_color(color(ASSISTANT_BORDER))
+                                    .border_color(surface(ASSISTANT_BORDER, cx))
                                     .rounded(px(CARD_RADIUS))
                                     .px(px(16.))
                                     .py(px(12.))
-                                    .child(markdown::render_blocks(&blocks, window, cx)),
+                                    .child(markdown::render_blocks_with_images(
+                                        &blocks,
+                                        &mut state.inline_images,
+                                        &cache_dir,
+                                        window,
+                                        cx,
+                                    )),
                             );
                         }
                         row = row.children(status_line(message, body.is_empty()));
-                    }
-                    if !body.is_empty() {
-                        let id = message.id;
-                        let (selector, action) = if user {
-                            ("chat-copy-message", "复制消息")
-                        } else {
-                            ("chat-copy-reply", "复制回复")
-                        };
-                        row = row.child(
-                            icon_button(selector, IconName::Copy, action, cx)
-                                .debug_selector(|| selector.into())
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    if let Some(m) =
-                                        v.core.chat_messages.iter().find(|m| m.id == id)
-                                    {
-                                        v.copy_text(content(&v.core, m).to_owned(), "已复制", cx);
-                                    }
-                                })),
-                        );
+                        let raw_is_open = state.raw_open.contains(&id);
+                        if raw_is_open && let Some(req_json) = last_user_request {
+                            let raw_copy = req_json.to_owned();
+                            row = row.child(
+                                div()
+                                    .debug_selector(|| "chat-raw-request".into())
+                                    .w_full()
+                                    .min_w_0()
+                                    .p(px(10.))
+                                    .rounded(px(CARD_RADIUS))
+                                    .bg(color(CODE_BG))
+                                    .border_1()
+                                    .border_color(color(BORDER_LIGHT))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .mb(px(6.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(color(MUTED))
+                                                    .child("原始请求（已脱敏）"),
+                                            )
+                                            .child(
+                                                icon_button(
+                                                    ("chat-copy-raw", id as u64),
+                                                    IconName::Copy,
+                                                    "复制原始请求",
+                                                    cx,
+                                                )
+                                                .on_click(cx.listener(move |v, _, _, cx| {
+                                                    v.copy_text(
+                                                        raw_copy.clone(),
+                                                        "已复制原始请求",
+                                                        cx,
+                                                    );
+                                                })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(color(MUTED))
+                                            .whitespace_normal()
+                                            .child(format_raw_json(req_json)),
+                                    ),
+                            );
+                        }
+                        let mut actions = div().flex().items_center().gap(px(4.));
+                        if !body.is_empty() {
+                            actions = actions.child(
+                                icon_button("chat-copy-reply", IconName::Copy, "复制回复", cx)
+                                    .debug_selector(|| "chat-copy-reply".into())
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        if let Some(m) =
+                                            v.core.chat_messages.iter().find(|m| m.id == id)
+                                        {
+                                            v.copy_text(
+                                                content(&v.core, m).to_owned(),
+                                                "已复制",
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            );
+                        }
+                        if message.status != Status::Pending {
+                            actions = actions
+                                .child(
+                                    icon_button(
+                                        ("chat-regen", id as u64),
+                                        gpui_kit_assets::IconName::RotateCcw,
+                                        "重新生成",
+                                        cx,
+                                    )
+                                    .debug_selector(|| "chat-regenerate".into())
+                                    .disabled(busy || parent.is_none())
+                                    .on_click(cx.listener(
+                                        move |v, _, _, cx| {
+                                            v.core.regenerate_chat(id);
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    icon_button(
+                                        ("chat-fork", id as u64),
+                                        gpui_kit_assets::IconName::GitFork,
+                                        "Fork 为新对话",
+                                        cx,
+                                    )
+                                    .debug_selector(move || format!("chat-fork-{id}"))
+                                    .disabled(busy)
+                                    .on_click(cx.listener(
+                                        move |v, _, window, cx| {
+                                            if v.core.fork_conversation_from(id).is_some() {
+                                                v.sync_composers(window, cx);
+                                                v.show_toast("已 Fork 到新对话", cx);
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
+                                );
+                        }
+                        if last_user_request.is_some() {
+                            actions = actions.child(
+                                icon_button(
+                                    ("chat-raw", id as u64),
+                                    gpui_kit_assets::IconName::Code,
+                                    "原始请求",
+                                    cx,
+                                )
+                                .debug_selector(|| "chat-raw-toggle".into())
+                                .selected(raw_is_open)
+                                .when(raw_is_open, |b| {
+                                    b.bg(color(ACCENT_BG)).text_color(color(ACCENT))
+                                })
+                                .on_click(cx.listener(
+                                    move |v, _, _, cx| {
+                                        if !v.chat_state.raw_open.remove(&id) {
+                                            v.chat_state.raw_open.insert(id);
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            );
+                        }
+                        if message.status != Status::Pending {
+                            actions = actions.child(
+                                icon_button(
+                                    ("chat-del-a", id as u64),
+                                    IconName::Delete,
+                                    "删除消息",
+                                    cx,
+                                )
+                                .debug_selector(|| "chat-delete-message".into())
+                                .disabled(busy)
+                                .on_click(cx.listener(
+                                    move |v, _, _, cx| {
+                                        v.core.delete_chat_message(id);
+                                        cx.notify();
+                                    },
+                                )),
+                            );
+                        }
+                        if message.input_tokens.is_some() || message.output_tokens.is_some() {
+                            let mut parts = Vec::new();
+                            if let Some(it) = message.input_tokens {
+                                parts.push(format!("输入 {it}"));
+                            }
+                            if let Some(ot) = message.output_tokens {
+                                parts.push(format!("输出 {ot}"));
+                            }
+                            actions = actions.child(
+                                div()
+                                    .debug_selector(|| "chat-usage".into())
+                                    .ml(px(6.))
+                                    .text_size(px(11.))
+                                    .text_color(color(MUTED))
+                                    .child(format!("{} tokens", parts.join(" · "))),
+                            );
+                        }
+                        row = row.child(actions);
                     }
                     row
                 })),
         )
         .into_any_element()
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn render_user_attachments(
+    attachments: &[ChatAttachment],
+    state: &mut ChatPageState,
+    cx: &Context<ImagerView>,
+) -> Div {
+    div()
+        .max_w(relative(0.75))
+        .flex()
+        .flex_wrap()
+        .justify_end()
+        .gap(px(8.))
+        .children(attachments.iter().map(|att| match att.kind {
+            AttachmentKind::Image => {
+                let open_path = att.local_path.clone();
+                if let Some(render_img) = state.resolve_attachment_image(&att.local_path) {
+                    let sz = render_img.size(0).to_pixels(1.);
+                    let scale = (px(180.) / sz.width.max(sz.height)).min(1.);
+                    let shown = sz.map(|s| (s * scale).max(px(36.)));
+                    div()
+                        .id(("chat-att-img", att.id as u64))
+                        .debug_selector(|| "chat-attachment-image".into())
+                        .cursor_pointer()
+                        .rounded(px(CONTROL_RADIUS))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(color(BORDER))
+                        .role(gpui::Role::Button)
+                        .aria_label(format!("预览附件图片 {}", att.filename))
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            v.set_viewer(Some(open_path.clone()), Some(window), cx);
+                        }))
+                        .child(img(render_img).w(shown.width).h(shown.height))
+                        .into_any_element()
+                } else {
+                    div()
+                        .id(("chat-att-img-missing", att.id as u64))
+                        .debug_selector(|| "chat-attachment-file".into())
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(CONTROL_RADIUS))
+                        .bg(color(PANEL_BG))
+                        .border_1()
+                        .border_color(color(BORDER))
+                        .text_size(px(12.))
+                        .child(format!("图片：{}", att.filename))
+                        .into_any_element()
+                }
+            }
+            AttachmentKind::Pdf | AttachmentKind::Text => {
+                let badge = if att.kind == AttachmentKind::Pdf {
+                    "PDF"
+                } else {
+                    "文本"
+                };
+                div()
+                    .id(("chat-att-file", att.id as u64))
+                    .debug_selector(|| "chat-attachment-file".into())
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .bg(color(PANEL_BG))
+                    .border_1()
+                    .border_color(color(BORDER))
+                    .text_size(px(12.))
+                    .child(div().text_color(color(ACCENT_HOVER)).child(badge))
+                    .child(div().max_w(px(180.)).truncate().child(att.filename.clone()))
+                    .child(
+                        div()
+                            .text_color(color(MUTED))
+                            .child(format_bytes(att.size_bytes)),
+                    )
+                    .into_any_element()
+            }
+        }))
 }
 
 fn reply_header(model: &str, time: &str) -> Div {
@@ -814,6 +1407,10 @@ pub(super) mod tests {
             name: "名称".into(),
             system_prompt: "  \n  ".into(),
             is_default: false,
+            temperature: None,
+            max_tokens: None,
+            history_limit: None,
+            reasoning_effort: None,
         };
         assert_eq!(summary(&a), "未设置系统提示词");
         a.system_prompt = format!("  甲\n{}  ", "🪴".repeat(200));

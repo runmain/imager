@@ -1,5 +1,7 @@
 // gpui-migration-and-groups AC-002 / BN-002
 use super::*;
+use crate::db::Status;
+use std::sync::atomic::Ordering;
 
 fn fixture() -> (tempfile::TempDir, AppCore) {
     let dir = tempfile::tempdir().unwrap();
@@ -391,6 +393,7 @@ fn background_results_notify_and_ignore_deleted_targets() {
                 }],
                 ..Default::default()
             },
+            assistant_text: None,
         })
         .unwrap();
     app.poll_jobs();
@@ -656,4 +659,589 @@ fn group_traversal_is_iterative_even_for_deep_trees() {
         9999
     );
     assert_eq!(app.topic_group_rows(GroupList::Targets(Some(90))).len(), 89);
+}
+
+// multimodal-chat-and-image-edit M1: Chat core control tests
+#[test]
+fn stop_chat_aborts_and_persists_accumulated_text_and_thinking() {
+    let (_dir, mut app) = fixture();
+    app.new_conversation();
+    let conv_id = app.current_conversation.unwrap();
+    let msg_id = app.db.add_chat_pending(conv_id).unwrap();
+    app.chatting.insert(conv_id);
+    app.pending_replies.insert(conv_id, msg_id);
+    app.streaming.insert(msg_id, "partial content".into());
+    app.streaming_thinking
+        .insert(msg_id, "partial thoughts".into());
+    let cancel = Arc::new(AtomicBool::new(false));
+    app.chat_cancels.insert(conv_id, cancel.clone());
+
+    app.stop_chat(conv_id);
+
+    assert!(cancel.load(Ordering::Relaxed));
+    assert!(!app.is_chatting());
+    assert!(!app.streaming.contains_key(&msg_id));
+    assert!(!app.streaming_thinking.contains_key(&msg_id));
+
+    let msgs = app.db.list_chat_messages(conv_id).unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].status, Status::Interrupted);
+    assert_eq!(msgs[0].content, "partial content");
+    assert_eq!(msgs[0].thinking, "partial thoughts");
+
+    // Late delta or done from worker thread should be ignored
+    app.poll_jobs();
+}
+
+#[test]
+fn regenerate_and_edit_resend_and_delete_message() {
+    let (_dir, mut app) = fixture();
+    let pid = app.providers[0].id;
+    app.providers[0].base_url = "http://127.0.0.1:1".into();
+    app.providers[0].api_key = "test-key".into();
+    app.db.update_provider(&app.providers[0]).unwrap();
+    app.new_conversation();
+    let conv_id = app.current_conversation.unwrap();
+    let _ = pid;
+
+    // Send first turn
+    *conversation_text(&mut app) = "q1".into();
+    app.send_chat();
+    // Simulate background finish
+    let pending_id = *app.pending_replies.get(&conv_id).unwrap();
+    app.finish_chat(
+        conv_id,
+        pending_id,
+        ChatOutcome {
+            http_status: Some(200),
+            text: "a1".into(),
+            thinking: "t1".into(),
+            ..Default::default()
+        },
+    );
+
+    let msgs = app.db.list_chat_messages(conv_id).unwrap();
+    assert_eq!(msgs.len(), 2);
+    let u1_id = msgs[0].id;
+    let a1_id = msgs[1].id;
+    assert_eq!(msgs[1].content, "a1");
+
+    // Regenerate a1
+    app.regenerate_chat(a1_id);
+    assert!(app.is_chatting());
+    let pending_a1_re = *app.pending_replies.get(&conv_id).unwrap();
+    app.finish_chat(
+        conv_id,
+        pending_a1_re,
+        ChatOutcome {
+            http_status: Some(200),
+            text: "a1_new".into(),
+            thinking: "t1_new".into(),
+            ..Default::default()
+        },
+    );
+    let msgs = app.db.list_chat_messages(conv_id).unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[1].content, "a1_new");
+
+    // Edit and resend u1
+    app.edit_and_resend_chat(u1_id, "edited q1".into());
+    assert!(app.is_chatting());
+    let pending_a1_edited = *app.pending_replies.get(&conv_id).unwrap();
+    app.finish_chat(
+        conv_id,
+        pending_a1_edited,
+        ChatOutcome {
+            http_status: Some(200),
+            text: "edited a1".into(),
+            ..Default::default()
+        },
+    );
+    let msgs = app.db.list_chat_messages(conv_id).unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0].content, "edited q1");
+    assert_eq!(msgs[1].content, "edited a1");
+
+    // Delete single message
+    app.delete_chat_message(msgs[1].id);
+    let msgs_after_del = app.db.list_chat_messages(conv_id).unwrap();
+    assert_eq!(msgs_after_del.len(), 1);
+    assert_eq!(msgs_after_del[0].id, u1_id);
+}
+
+#[test]
+fn chat_attachment_drafts_isolate_validate_and_send() {
+    let (_dir, mut app) = fixture();
+    let pid = app.providers[0].id;
+    let mut p = app.providers[0].clone();
+    p.base_url = "http://127.0.0.1:1".into();
+    p.api_key = "k".into();
+    app.db.update_provider(&p).unwrap();
+    app.reload_providers();
+    app.talk_model = Some((pid, "chat".into()));
+
+    app.new_conversation();
+    let c1 = app.current_conversation.unwrap();
+    assert!(app.talk_send_blocker().is_some());
+
+    // Reject empty and binary payloads
+    assert!(!app.add_chat_attachment_bytes("empty.txt", b""));
+    assert!(app.banner.as_deref().unwrap_or("").contains("空"));
+    assert!(!app.add_chat_attachment_bytes("bin.dat", &[0, 1, 2, 0xff]));
+
+    // Valid text attachment unblocks send even with empty text
+    assert!(app.add_chat_attachment_bytes("spec.txt", b"hello attachment"));
+    assert!(app.talk_send_blocker().is_none());
+
+    // Isolation across conversations (create distinct second conversation)
+    let aid = app.talk_assistant.unwrap();
+    let c2 = app.db.create_conversation(aid).unwrap().id;
+    app.reload_conversations();
+    app.select_conversation(Some(c2));
+    assert_ne!(c1, c2);
+    assert!(app.chat_attachments_draft.get(Some(c2)).is_empty());
+    assert!(app.talk_send_blocker().is_some());
+
+    // Enforce max 10 attachments
+    for i in 0..10 {
+        assert!(app.add_chat_attachment_bytes(&format!("f{i}.txt"), b"ok"));
+    }
+    assert!(!app.add_chat_attachment_bytes("f10.txt", b"overflow"));
+    assert!(app.banner.as_deref().unwrap_or("").contains("最多"));
+    app.remove_chat_attachment(0);
+    assert_eq!(app.chat_attachments_draft.get(Some(c2)).len(), 9);
+
+    // Deleting c2 clears its attachment draft and preserves c1's
+    app.delete_conversation(c2);
+    assert_eq!(app.current_conversation, Some(c1));
+    assert_eq!(app.chat_attachments_draft.get(Some(c1)).len(), 1);
+
+    // Send attachment-only message on c1 and verify DB persistence + title fallback
+    app.send_chat();
+    assert!(app.chat_attachments_draft.get(Some(c1)).is_empty());
+    let pending = *app.pending_replies.get(&c1).unwrap();
+    app.finish_chat(
+        c1,
+        pending,
+        ChatOutcome {
+            http_status: Some(200),
+            text: "收到".into(),
+            ..Default::default()
+        },
+    );
+    let msgs = app.db.list_chat_messages(c1).unwrap();
+    assert_eq!(msgs[0].content, "");
+    assert_eq!(msgs[0].attachments.len(), 1);
+    assert_eq!(msgs[0].attachments[0].filename, "spec.txt");
+    assert_eq!(
+        app.db.get_conversation(c1).unwrap().unwrap().title,
+        "spec.txt"
+    );
+}
+
+#[test]
+fn m3_image_mode_switching_model_filtering_and_persistence() {
+    let (_dir, mut app) = fixture();
+    let claude = app
+        .db
+        .add_provider(
+            "Claude",
+            "https://api.anthropic.com",
+            "k",
+            ProviderKind::Anthropic,
+        )
+        .unwrap();
+    app.db
+        .set_provider_models(claude, &["claude-3-opus".into()])
+        .unwrap();
+    app.reload_providers();
+
+    // In Generate or Edit mode, available_models only includes OpenAI-compatible providers
+    app.set_image_mode(ImageMode::Generate);
+    let gen_models = app.available_models();
+    assert!(!gen_models.iter().any(|(p, _, _)| *p == claude));
+
+    app.set_image_mode(ImageMode::Edit);
+    let edit_models = app.available_models();
+    assert!(!edit_models.iter().any(|(p, _, _)| *p == claude));
+
+    // In Chat mode, available_models includes all enabled providers (OpenAI, OpenAIChat, Anthropic)
+    app.set_image_mode(ImageMode::Chat);
+    let chat_models = app.available_models();
+    assert!(chat_models.iter().any(|(p, _, _)| *p == claude));
+
+    // Persistence on topic
+    app.new_topic();
+    let tid = app.current_topic.unwrap();
+    app.set_image_mode(ImageMode::Edit);
+    app.set_image_count(3);
+    let topic_reloaded = app.db.get_topic(tid).unwrap().unwrap();
+    assert_eq!(topic_reloaded.last_mode, ImageMode::Edit);
+    assert_eq!(topic_reloaded.last_count, 3);
+}
+
+#[test]
+fn m3_topic_references_draft_isolation_and_edit_blocker() {
+    let (dir, mut app) = fixture();
+    app.new_topic();
+    let t1 = app.current_topic.unwrap();
+
+    // Edit mode with no references should block send
+    app.set_image_mode(ImageMode::Edit);
+    *topic_text(&mut app) = "edit prompt".into();
+    assert_eq!(app.send_blocker(), Some("请先添加至少一张参考图"));
+
+    // Add a non-image file -> should reject
+    let txt_file = dir.path().join("test.txt");
+    std::fs::write(&txt_file, b"hello text").unwrap();
+    assert!(!app.add_topic_reference_file(&txt_file));
+    assert!(app.banner.as_deref().unwrap_or("").contains("图片"));
+    assert!(app.topic_references_draft.references(Some(t1)).is_empty());
+
+    // Add valid image file
+    let png_bytes = storage::decode_base64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    )
+    .unwrap();
+    let png_file = dir.path().join("valid.png");
+    std::fs::write(&png_file, &png_bytes).unwrap();
+    assert!(app.add_topic_reference_file(&png_file));
+    assert_eq!(app.topic_references_draft.references(Some(t1)).len(), 1);
+    assert_eq!(app.send_blocker(), None);
+
+    // Set invalid mask (not PNG, e.g. text file or gif)
+    let bad_mask = dir.path().join("mask.txt");
+    std::fs::write(&bad_mask, b"not a png").unwrap();
+    assert!(!app.set_topic_mask_file(&bad_mask));
+    assert!(app.topic_references_draft.mask(Some(t1)).is_none());
+
+    // Set valid mask
+    assert!(app.set_topic_mask_file(&png_file));
+    assert!(app.topic_references_draft.mask(Some(t1)).is_some());
+
+    // Switch topic: references are isolated
+    let t2 = app.db.create_topic().unwrap().id;
+    app.reload_topics();
+    app.select_topic(Some(t2));
+    assert!(app.topic_references_draft.references(Some(t2)).is_empty());
+    assert!(app.topic_references_draft.mask(Some(t2)).is_none());
+
+    // Select t1 back
+    app.select_topic(Some(t1));
+    assert_eq!(app.topic_references_draft.references(Some(t1)).len(), 1);
+    assert!(app.topic_references_draft.mask(Some(t1)).is_some());
+
+    // Remove reference
+    app.remove_topic_reference(0);
+    assert!(app.topic_references_draft.references(Some(t1)).is_empty());
+    assert_eq!(app.send_blocker(), Some("请先添加至少一张参考图"));
+}
+
+#[test]
+fn m4_search_jump_theme_and_markdown_export() {
+    use crate::db::{NewAttachment, SearchKind, ThemePreference};
+    use crate::storage::AttachmentKind;
+    use crate::title::TitleSource;
+
+    let (dir, mut app) = fixture();
+    assert_eq!(app.settings.ui_theme, ThemePreference::Light);
+    app.set_theme(ThemePreference::Dark);
+    assert_eq!(
+        app.db.load_settings().unwrap().ui_theme,
+        ThemePreference::Dark
+    );
+
+    // Seed topic & second-assistant conversation
+    let pid = app.providers[0].id;
+    let topic = app.db.create_topic().unwrap();
+    app.db
+        .set_topic_title(topic.id, "星空海报", TitleSource::Manual, None)
+        .unwrap();
+
+    let a2 = app.db.add_assistant("代码专家", "你是专家").unwrap();
+    app.reload_assistants();
+    let conv = app.db.create_conversation(a2).unwrap();
+    app.db
+        .set_conversation_title(conv.id, "并发排查", TitleSource::Manual, None)
+        .unwrap();
+    app.db
+        .add_chat_user_with_attachments(
+            conv.id,
+            "为什么会死锁？",
+            pid,
+            "chat",
+            r#"{"secret":"should-not-export"}"#,
+            &[NewAttachment {
+                kind: AttachmentKind::Text,
+                filename: "lock.rs".into(),
+                mime_type: "text/plain".into(),
+                local_path: "/tmp/lock.rs".into(),
+                size_bytes: 128,
+                width: None,
+                height: None,
+            }],
+        )
+        .unwrap();
+    let reply_id = app.db.add_chat_pending(conv.id).unwrap();
+    app.db
+        .finish_chat_ex(
+            reply_id,
+            Status::Success,
+            "因为锁顺序不一致",
+            Some(200),
+            None,
+            "先检查 A 锁再检查 B 锁",
+            None,
+            Some(10),
+            Some(20),
+        )
+        .unwrap();
+
+    // Jump to conversation hit across assistant
+    let hits = app.search("死锁");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].kind, SearchKind::Conversation);
+    app.jump_to_search_hit(&hits[0]);
+    assert_eq!(app.page, Page::Talk);
+    assert_eq!(app.talk_assistant, Some(a2));
+    assert_eq!(app.current_conversation, Some(conv.id));
+
+    // Export Markdown and verify structure & zero request_json / API key leak
+    let md_path = dir.path().join("exported.md");
+    app.export_current_conversation(&md_path).unwrap();
+    let md = std::fs::read_to_string(&md_path).unwrap();
+    assert!(md.contains("# 并发排查"));
+    assert!(md.contains("代码专家"));
+    assert!(md.contains("lock.rs"));
+    assert!(md.contains("<details>"));
+    assert!(md.contains("先检查 A 锁再检查 B 锁"));
+    assert!(md.contains("因为锁顺序不一致"));
+    assert!(!md.contains("should-not-export"));
+
+    // Jump to topic hit
+    let topic_hits = app.search("星空");
+    assert_eq!(topic_hits.len(), 1);
+    app.jump_to_search_hit(&topic_hits[0]);
+    assert_eq!(app.page, Page::Chat);
+    assert_eq!(app.current_topic, Some(topic.id));
+}
+
+#[test]
+fn m3_generate_and_edit_auto_carry_previous_image_context() {
+    use crate::db::{AssistantResult, ImageMode, ImageRecord, SentRequest};
+
+    let (dir, mut app) = fixture();
+    let pid = app.providers[0].id;
+    let topic = app.db.create_topic().unwrap();
+    app.reload_topics();
+    app.select_topic(Some(topic.id));
+
+    // Create a real saved image from Turn 1
+    let img1 = dir.path().join("turn1.png");
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 200, 120, 255]))
+        .save(&img1)
+        .unwrap();
+    let u1 = app
+        .db
+        .add_user_message(
+            topic.id,
+            "门户系统全貌",
+            &SentRequest {
+                provider_id: pid,
+                model_id: "gpt-image-2.6".into(),
+                size: "1024x1024".into(),
+                request_json: "{}".into(),
+            },
+        )
+        .unwrap();
+    let a1 = app.db.add_pending_assistant(topic.id, u1).unwrap();
+    app.db
+        .finish_assistant(
+            a1,
+            &AssistantResult {
+                status: Status::Success,
+                http_status: Some(200),
+                response_body: Some("{}".into()),
+                error: None,
+                failures: Vec::new(),
+                images: vec![ImageRecord {
+                    local_path: img1.display().to_string(),
+                    format: "PNG".into(),
+                    width: Some(4),
+                    height: Some(4),
+                    source_field: "b64_json".into(),
+                    origin: None,
+                }],
+            },
+        )
+        .unwrap();
+    app.reload_messages();
+
+    // Edit mode without manual reference should be unblocked because Turn 1 has a valid image
+    app.set_image_mode(ImageMode::Edit);
+    *topic_text(&mut app) = "去掉左侧菜单".into();
+    assert_eq!(app.send_blocker(), None);
+
+    // Generate mode with image_carry_context=true auto-carries Turn 1 image into Edit mode
+    app.set_image_mode(ImageMode::Generate);
+    assert!(app.image_carry_context);
+    app.send();
+    let msgs = app.db.list_messages(topic.id).unwrap();
+    let u2 = &msgs[2];
+    assert_eq!(u2.mode, ImageMode::Edit);
+    assert_eq!(u2.references.len(), 1);
+    assert_eq!(u2.references[0].local_path, img1.display().to_string());
+
+    // Turning off image_carry_context keeps Generate mode with no references
+    app.generating.clear();
+    app.image_carry_context = false;
+    *topic_text(&mut app) = "全新画一张".into();
+    app.send();
+    let msgs2 = app.db.list_messages(topic.id).unwrap();
+    let u3 = msgs2
+        .iter()
+        .rev()
+        .find(|m| m.role == crate::db::Role::User)
+        .unwrap();
+    assert_eq!(u3.mode, ImageMode::Generate);
+    assert!(u3.references.is_empty());
+}
+
+// multimodal-chat-and-image-edit AC-008 / BN-006
+#[test]
+fn m5_chat_retry_invalid_provider_keeps_answer_and_draft() {
+    let (_dir, mut app) = fixture();
+    app.new_conversation();
+    let cid = app.current_conversation.unwrap();
+    let uid = app
+        .db
+        .add_chat_user(
+            cid,
+            "库存 60 件，每天发 12 件，能用几天？",
+            app.providers[0].id,
+            "text",
+            "{}",
+        )
+        .unwrap();
+    let aid = app.db.add_chat_pending(cid).unwrap();
+    app.db
+        .finish_chat(aid, Status::Success, "60 ÷ 12 = 5 天。", Some(200), None)
+        .unwrap();
+    app.reload_chat_messages();
+    let original = app.chat_messages.clone();
+    *conversation_text(&mut app) = "还需保留两天安全库存。".into();
+    app.edit_and_resend_chat(uid, "若每天发 15 件呢？".into());
+    assert_eq!(app.db.list_chat_messages(cid).unwrap(), original);
+    assert_eq!(conversation_text(&mut app), "还需保留两天安全库存。");
+    assert!(app.banner.is_some() && !app.is_chatting());
+}
+
+#[test]
+fn m5_image_retry_preflight_preserves_prompt_and_result() {
+    let (_dir, mut app) = fixture();
+    app.new_topic();
+    let tid = app.current_topic.unwrap();
+    let uid = app
+        .db
+        .add_user_message(
+            tid,
+            "仓储手册封面，蓝色物流箱",
+            &crate::db::SentRequest {
+                provider_id: app.providers[0].id,
+                model_id: "text".into(),
+                size: "1024x1024".into(),
+                request_json: "{}".into(),
+            },
+        )
+        .unwrap();
+    let id = app.db.add_pending_assistant(tid, uid).unwrap();
+    app.db
+        .finish_assistant_ex(
+            id,
+            &crate::db::AssistantResult {
+                status: Status::Success,
+                http_status: Some(200),
+                response_body: None,
+                error: None,
+                failures: vec![],
+                images: vec![],
+            },
+            Some("封面设计：蓝色物流箱，白色背景。"),
+        )
+        .unwrap();
+    app.reload_messages();
+    let original = app.messages.clone();
+    app.edit_and_retry_image(uid, "改成橙色物流箱".into());
+    assert_eq!(app.db.list_messages(tid).unwrap(), original);
+    assert!(!app.is_generating() && app.banner.is_some());
+}
+
+#[test]
+fn m5_pair_fork_skips_orphan_even_after_reopen_and_fork() {
+    let (dir, mut app) = fixture();
+    app.new_conversation();
+    let cid = app.current_conversation.unwrap();
+    let mut ids = vec![];
+    for (q, a) in [
+        ("12件每天，7天要备多少？", "84件。"),
+        ("改成5天？", "60件。"),
+    ] {
+        ids.push(app.db.add_chat_user(cid, q, 1, "text", "{}").unwrap());
+        let id = app.db.add_chat_pending(cid).unwrap();
+        app.db
+            .finish_chat(id, Status::Success, a, Some(200), None)
+            .unwrap();
+        ids.push(id);
+    }
+    app.db.delete_chat_message(ids[1]).unwrap();
+    app.db.delete_chat_message(ids[2]).unwrap();
+    let fork = app.db.fork_conversation_up_to(cid, ids[3]).unwrap();
+    let (db, _) = Db::open(&dir.path().join("core.db")).unwrap();
+    for id in [cid, fork.id] {
+        let saved = db.list_chat_messages(id).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(
+            api::build_multimodal_history(&saved, "重新计算安全库存", &[], None).len(),
+            1
+        );
+    }
+}
+
+#[test]
+fn m5_topic_state_reselect_uses_saved_selection_and_reverts_write_failure() {
+    let (dir, mut app) = fixture();
+    app.new_topic();
+    let id = app.current_topic.unwrap();
+    app.set_image_mode(ImageMode::Edit);
+    app.set_image_count(3);
+    app.select_topic(Some(id));
+    assert_eq!((app.image_mode, app.image_count), (ImageMode::Edit, 3));
+    let peer = rusqlite::Connection::open(dir.path().join("core.db")).unwrap();
+    peer.execute_batch("CREATE TRIGGER reject_options BEFORE UPDATE ON topics BEGIN SELECT RAISE(ABORT,'blocked'); END;").unwrap();
+    app.set_image_count(2);
+    assert_eq!(app.image_count, 3);
+    assert!(app.banner.as_deref().unwrap().contains("blocked"));
+    app.select_topic(Some(id));
+    assert_eq!(app.image_count, 3);
+}
+
+#[test]
+fn m5_topic_state_each_topic_restores_carry_without_inheriting_previous() {
+    let (dir, mut app) = fixture();
+    app.new_topic();
+    let id = app.current_topic.unwrap();
+    let peer = rusqlite::Connection::open(dir.path().join("core.db")).unwrap();
+    peer.execute(
+        "INSERT INTO preferences(key,value) VALUES (?1,'0')",
+        [format!("image_carry_context:{id}")],
+    )
+    .unwrap();
+    let other = app.db.create_topic().unwrap().id;
+    app.reload_topics();
+    app.select_topic(Some(id));
+    assert!(!app.image_carry_context);
+    app.select_topic(Some(other));
+    assert!(app.image_carry_context);
+    app.select_topic(Some(id));
+    assert!(!app.image_carry_context);
 }

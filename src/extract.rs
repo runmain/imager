@@ -29,17 +29,47 @@ static DATA_URI: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=_-]+").unwrap());
 static MD_IMAGE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"!\[[^\]]*\]\((https?://[^)\s]+)\)").unwrap());
+static MD_IMAGE_ANY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"!\[[^\]]*\]\(([^)\s]+)\)").unwrap());
 static LINK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"https?://[^\s"'<>()\[\]]+"#).unwrap());
+static MD_DATA_IMAGE_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"!\[[^\]]*\]\(data:image/[^)\s]+\)").unwrap());
 
 pub fn extract_candidates(body: &str) -> Vec<Candidate> {
     let mut out = Vec::new();
     match serde_json::from_str::<Value>(body) {
         Ok(json) => {
+            // 1. data[]
             if let Some(items) = json.get("data").and_then(Value::as_array) {
                 for item in items {
                     if let Some(c) = from_data_item(item) {
                         push_unique(&mut out, c);
+                    }
+                }
+            }
+            // 2. OpenAI Responses output[] where item["type"] == "image_generation_call" -> item["result"]
+            if let Some(output) = json.get("output").and_then(Value::as_array) {
+                for item in output {
+                    if item.get("type").and_then(Value::as_str) == Some("image_generation_call")
+                        && let Some(res) = item.get("result").and_then(Value::as_str)
+                        && let Some(c) = classify("result", res, false)
+                    {
+                        push_unique(&mut out, c);
+                    }
+                }
+            }
+            // 3. OpenAI Chat Completions choices[].message.images[]
+            if let Some(choices) = json.get("choices").and_then(Value::as_array) {
+                for choice in choices {
+                    if let Some(images) =
+                        choice.pointer("/message/images").and_then(Value::as_array)
+                    {
+                        for img in images {
+                            if let Some(c) = from_data_item(img) {
+                                push_unique(&mut out, c);
+                            }
+                        }
                     }
                 }
             }
@@ -130,6 +160,12 @@ fn scan_json(key: &str, v: &Value, out: &mut Vec<Candidate>) {
                     push_unique(out, c);
                 }
             } else {
+                for cap in MD_IMAGE_ANY.captures_iter(s) {
+                    let target = &cap[1];
+                    if let Some(c) = classify(key, target, is_http(target)) {
+                        push_unique(out, c);
+                    }
+                }
                 for m in DATA_URI.find_iter(s) {
                     push_unique(
                         out,
@@ -164,6 +200,31 @@ fn scan_text(body: &str, out: &mut Vec<Candidate>) {
             .trim_end_matches(['.', ',', ';', ':', '!', '?', '。', '，']);
         push_unique(out, text(SourceKind::Url, link));
     }
+}
+
+/// 移除文本中的 markdown 格式 data:image 图片标签（`![...](data:image/...)`）以及孤立的 `data:image/...;base64,...`，
+/// 并压缩多余的空白行，使助手文本保留干净的人类可读正文。
+pub fn strip_image_data_uris(text: &str) -> String {
+    let without_md = MD_DATA_IMAGE_TAG.replace_all(text, "");
+    let without_uris = DATA_URI.replace_all(&without_md, "");
+    let lines: Vec<&str> = without_uris.lines().map(str::trim_end).collect();
+    let mut cleaned: Vec<&str> = Vec::new();
+    let mut blank = false;
+    for line in lines {
+        if line.trim().is_empty() {
+            if !blank && !cleaned.is_empty() {
+                cleaned.push("");
+                blank = true;
+            }
+        } else {
+            cleaned.push(line);
+            blank = false;
+        }
+    }
+    while cleaned.last().is_some_and(|l| l.is_empty()) {
+        cleaned.pop();
+    }
+    cleaned.join("\n")
 }
 
 /// 把响应体中的字符串值里出现的 `from` 替换为 `to`；JSON 按字符串值替换并保持字段顺序，非 JSON 按文本替换。
@@ -299,5 +360,50 @@ mod tests {
             "x <b> y"
         );
         assert_eq!(redact(body, &[]), body);
+    }
+
+    #[test]
+    fn extract_responses_output_image_call() {
+        let body = r#"{"output":[{"type":"image_generation_call","result":"data:image/png;base64,QUJD"}]}"#;
+        assert_eq!(
+            extract_candidates(body),
+            vec![c(
+                "result",
+                SourceKind::Base64,
+                "data:image/png;base64,QUJD"
+            )]
+        );
+    }
+
+    #[test]
+    fn extract_chat_completions_images() {
+        let body = r#"{"choices":[{"message":{"images":[{"b64_json":"QUJD"}]}}]}"#;
+        assert_eq!(
+            extract_candidates(body),
+            vec![c("b64_json", SourceKind::Base64, "QUJD")]
+        );
+    }
+
+    #[test]
+    fn extract_markdown_image_in_json_string() {
+        let body = r#"{"choices":[{"message":{"content":"Here is your image: ![gen](https://cdn.example.com/a.png) enjoy!"}}]}"#;
+        assert_eq!(
+            extract_candidates(body),
+            vec![c(
+                "content",
+                SourceKind::Url,
+                "https://cdn.example.com/a.png"
+            )]
+        );
+    }
+
+    #[test]
+    fn strip_image_data_uris_removes_markdown_and_bare_uris() {
+        let text = "Here is the image:\n\n![test](data:image/png;base64,AAAA)\n\nAlso bare: data:image/jpeg;base64,BBBB\n\nHope you like it!";
+        let stripped = strip_image_data_uris(text);
+        assert_eq!(
+            stripped,
+            "Here is the image:\n\nAlso bare:\n\nHope you like it!"
+        );
     }
 }

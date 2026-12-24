@@ -12,6 +12,7 @@ fn req() -> GenerateRequest {
         model: "gpt-image-x".into(),
         prompt: "一只猫".into(),
         size: "1024x1024".into(),
+        n: 1,
     }
 }
 
@@ -620,5 +621,788 @@ fn history_alternates_and_skips_failed() {
     assert_eq!(api::build_history(&[], "only"), hist(&[(User, "only")]));
     for w in h.windows(2) {
         assert_ne!(w[0].0, w[1].0, "角色必须交替");
+    }
+}
+
+// multimodal-chat-and-image-edit M1: Chat Params, OpenAI Chat Completions, Thinking, Abort, History Limit
+#[test]
+fn history_limit_respects_n_pairs_and_never_includes_thinking() {
+    use Role::*;
+    use Status::*;
+    let stored = [
+        (User, "q1", Success),
+        (Assistant, "a1", Success),
+        (User, "q2", Success),
+        (Assistant, "a2", Success),
+        (User, "q3", Success),
+        (Assistant, "a3", Success),
+    ];
+    let h1 = api::build_history_with_limit(&stored, "q4", Some(2));
+    assert_eq!(
+        h1,
+        hist(&[
+            (User, "q2"),
+            (Assistant, "a2"),
+            (User, "q3"),
+            (Assistant, "a3"),
+            (User, "q4")
+        ])
+    );
+    let h2 = api::build_history_with_limit(&stored, "q4", Some(1));
+    assert_eq!(h2, hist(&[(User, "q3"), (Assistant, "a3"), (User, "q4")]));
+    let h_none = api::build_history_with_limit(&stored, "q4", None);
+    assert_eq!(h_none.len(), 7);
+}
+
+#[test]
+fn openai_chat_completions_body_and_params() {
+    let h = hist(&[
+        (Role::User, "hi"),
+        (Role::Assistant, "hello"),
+        (Role::User, "what's up"),
+    ]);
+    let params = api::ChatParams {
+        temperature: Some(0.7),
+        max_tokens: Some(2048),
+        reasoning_effort: Some("high".into()),
+    };
+    let body = api::chat_body_with_params(
+        ProviderKind::OpenAIChat,
+        "gpt-4o",
+        "system-msg",
+        &h,
+        &params,
+    );
+    assert_eq!(body["model"], "gpt-4o");
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["stream_options"]["include_usage"], true);
+    assert_eq!(body["temperature"], 0.7);
+    assert_eq!(body["max_tokens"], 2048);
+    assert_eq!(body["reasoning_effort"], "high");
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert_eq!(body["messages"][0]["content"], "system-msg");
+    assert_eq!(body["messages"][1]["role"], "user");
+    assert_eq!(body["messages"][1]["content"], "hi");
+    assert_eq!(body["messages"][2]["role"], "assistant");
+    assert_eq!(body["messages"][2]["content"], "hello");
+    assert_eq!(body["messages"][3]["role"], "user");
+    assert_eq!(body["messages"][3]["content"], "what's up");
+}
+
+#[test]
+fn openai_chat_streaming_thinking_usage_and_abort() {
+    let srv = MockServer::start(vec![(
+        "/chat/completions",
+        Reply::sse(&[
+            (
+                "delta",
+                r#"{"choices":[{"delta":{"reasoning_content":"think1"}}]}"#,
+            ),
+            ("delta", r#"{"choices":[{"delta":{"content":"ans1"}}]}"#),
+            (
+                "delta",
+                r#"{"choices":[{"delta":{"reasoning_content":"think2"}}]}"#,
+            ),
+            ("delta", r#"{"choices":[{"delta":{"content":"ans2"}}]}"#),
+            (
+                "usage",
+                r#"{"usage":{"prompt_tokens":15,"completion_tokens":35}}"#,
+            ),
+            ("done", "[DONE]"),
+        ]),
+    )]);
+
+    let h = hist(&[(Role::User, "q")]);
+    let body = api::chat_body(ProviderKind::OpenAIChat, "gpt-4o", "", &h);
+    let mut deltas = Vec::new();
+    let mut thinkings = Vec::new();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let outcome = api::stream_chat_with_control(
+        ProviderKind::OpenAIChat,
+        &srv.base,
+        KEY,
+        &body,
+        &cancel,
+        &mut |d| deltas.push(d.to_string()),
+        &mut |t| thinkings.push(t.to_string()),
+    );
+
+    assert_eq!(outcome.text, "ans1ans2");
+    assert_eq!(outcome.thinking, "think1think2");
+    assert_eq!(deltas, vec!["ans1", "ans2"]);
+    assert_eq!(thinkings, vec!["think1", "think2"]);
+    assert_eq!(outcome.input_tokens, Some(15));
+    assert_eq!(outcome.output_tokens, Some(35));
+    assert!(!outcome.cancelled);
+    assert!(outcome.error.is_none());
+}
+
+#[test]
+fn openai_chat_streaming_abort_mid_stream() {
+    let srv = MockServer::start(vec![(
+        "/chat/completions",
+        Reply::sse(&[
+            ("delta", r#"{"choices":[{"delta":{"content":"chunk1"}}]}"#),
+            ("delta", r#"{"choices":[{"delta":{"content":"chunk2"}}]}"#),
+            ("delta", r#"{"choices":[{"delta":{"content":"chunk3"}}]}"#),
+            ("done", "[DONE]"),
+        ]),
+    )]);
+
+    let h = hist(&[(Role::User, "q")]);
+    let body = api::chat_body(ProviderKind::OpenAIChat, "gpt-4o", "", &h);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let outcome = api::stream_chat_with_control(
+        ProviderKind::OpenAIChat,
+        &srv.base,
+        KEY,
+        &body,
+        &cancel,
+        &mut |_| {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        },
+        &mut |_| {},
+    );
+
+    assert!(outcome.cancelled);
+    assert_eq!(outcome.text, "chunk1");
+    assert!(outcome.error.is_none());
+}
+
+#[test]
+fn openai_chat_title_generation() {
+    let gw = MockServer::start(vec![(
+        "/chat/completions",
+        Reply::json(
+            200,
+            r#"{"choices":[{"message":{"content":"  新的标题  "}}]}"#,
+        ),
+    )]);
+    let t = api::generate_title(ProviderKind::OpenAIChat, &gw.base, KEY, "gpt-4o", "hi").unwrap();
+    assert_eq!(t, "  新的标题  ");
+    assert_eq!(
+        imageclient::title::clean_title(&t).as_deref(),
+        Some("新的标题")
+    );
+    let r = &gw.recorded()[0];
+    assert_eq!(
+        r.headers.get("authorization").map(String::as_str),
+        Some(format!("Bearer {KEY}").as_str())
+    );
+}
+
+#[test]
+fn anthropic_thinking_and_usage() {
+    let srv = MockServer::start(vec![(
+        "/messages",
+        Reply::sse(&[
+            (
+                "message_start",
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":50}}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hmm"}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"hello"}}"#,
+            ),
+            (
+                "message_delta",
+                r#"{"type":"message_delta","usage":{"output_tokens":25}}"#,
+            ),
+            ("message_stop", r#"{"type":"message_stop"}"#),
+        ]),
+    )]);
+
+    let h = hist(&[(Role::User, "q")]);
+    let body = api::chat_body(ProviderKind::Anthropic, "claude-3-7-sonnet", "", &h);
+    let mut think = String::new();
+    let outcome = api::stream_chat_with_control(
+        ProviderKind::Anthropic,
+        &srv.base,
+        KEY,
+        &body,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |_| {},
+        &mut |t| think.push_str(t),
+    );
+
+    assert_eq!(outcome.text, "hello");
+    assert_eq!(outcome.thinking, "hmm");
+    assert_eq!(think, "hmm");
+    assert_eq!(outcome.input_tokens, Some(50));
+    assert_eq!(outcome.output_tokens, Some(25));
+}
+
+#[test]
+fn openai_responses_thinking_and_usage() {
+    let srv = MockServer::start(vec![(
+        "/responses",
+        Reply::sse(&[
+            (
+                "delta",
+                r#"{"type":"response.reasoning_text.delta","delta":"deep thought"}"#,
+            ),
+            (
+                "delta",
+                r#"{"type":"response.output_text.delta","delta":"answer"}"#,
+            ),
+            (
+                "completed",
+                r#"{"type":"response.completed","response":{"usage":{"input_tokens":100,"output_tokens":200}}}"#,
+            ),
+        ]),
+    )]);
+
+    let h = hist(&[(Role::User, "q")]);
+    let body = api::chat_body(ProviderKind::OpenAI, "o3-mini", "", &h);
+    let outcome = api::stream_chat_with_control(
+        ProviderKind::OpenAI,
+        &srv.base,
+        KEY,
+        &body,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |_| {},
+        &mut |_| {},
+    );
+
+    assert_eq!(outcome.text, "answer");
+    assert_eq!(outcome.thinking, "deep thought");
+    assert_eq!(outcome.input_tokens, Some(100));
+    assert_eq!(outcome.output_tokens, Some(200));
+}
+
+#[test]
+fn chat_body_multimodal_all_three_protocols_and_redaction() {
+    use imageclient::api::{ChatAttachmentRef, ChatParams, ChatTurn};
+    use imageclient::storage::{self, AttachmentKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let img = storage::save_attachment_bytes(dir.path(), "pic.png", &tiny_png()).unwrap();
+    let pdf =
+        storage::save_attachment_bytes(dir.path(), "doc.pdf", b"%PDF-1.4\nhello pdf\n").unwrap();
+    let txt = storage::save_attachment_bytes(dir.path(), "note.rs", b"fn main() {}").unwrap();
+    let img_b64 = storage::encode_base64(&tiny_png());
+    let pdf_b64 = storage::encode_base64(b"%PDF-1.4\nhello pdf\n");
+
+    let turn = ChatTurn {
+        role: Role::User,
+        text: "请分析这些文件".into(),
+        attachments: vec![
+            ChatAttachmentRef {
+                kind: AttachmentKind::Image,
+                filename: img.filename.clone(),
+                mime_type: img.mime_type.clone(),
+                local_path: img.local_path.clone(),
+                size_bytes: img.size_bytes,
+            },
+            ChatAttachmentRef {
+                kind: AttachmentKind::Pdf,
+                filename: pdf.filename.clone(),
+                mime_type: pdf.mime_type.clone(),
+                local_path: pdf.local_path.clone(),
+                size_bytes: pdf.size_bytes,
+            },
+            ChatAttachmentRef {
+                kind: AttachmentKind::Text,
+                filename: txt.filename.clone(),
+                mime_type: txt.mime_type.clone(),
+                local_path: txt.local_path.clone(),
+                size_bytes: txt.size_bytes,
+            },
+        ],
+    };
+
+    for kind in ProviderKind::ALL {
+        let (wire, redacted) = api::chat_body_multimodal(
+            kind,
+            "multi-model",
+            "sys",
+            std::slice::from_ref(&turn),
+            &ChatParams::default(),
+        )
+        .unwrap();
+        let wire_s = wire.to_string();
+        let red_s = redacted.to_string();
+        assert!(wire_s.contains(&img_b64), "{kind:?} wire missing img b64");
+        assert!(wire_s.contains(&pdf_b64), "{kind:?} wire missing pdf b64");
+        assert!(
+            wire_s.contains("fn main() {}"),
+            "{kind:?} wire missing text attachment"
+        );
+        assert!(
+            !red_s.contains(&img_b64) && !red_s.contains(&pdf_b64),
+            "{kind:?} redacted leaked raw base64: {red_s}"
+        );
+        assert!(
+            red_s.contains("<image:") && red_s.contains("<pdf:"),
+            "{kind:?} redacted missing placeholders: {red_s}"
+        );
+        match kind {
+            ProviderKind::OpenAI => {
+                let parts = wire["input"][0]["content"].as_array().unwrap();
+                assert!(parts.iter().any(|p| p["type"] == "input_image"));
+                assert!(parts.iter().any(|p| p["type"] == "input_file"));
+            }
+            ProviderKind::OpenAIChat => {
+                let parts = wire["messages"][1]["content"].as_array().unwrap();
+                assert!(parts.iter().any(|p| p["type"] == "image_url"));
+                assert!(parts.iter().any(|p| p["type"] == "file"));
+            }
+            ProviderKind::Anthropic => {
+                let parts = wire["messages"][0]["content"].as_array().unwrap();
+                assert!(parts.iter().any(|p| p["type"] == "image"));
+                assert!(parts.iter().any(|p| p["type"] == "document"));
+            }
+        }
+    }
+}
+
+#[test]
+fn generate_images_with_n_count() {
+    let b64 = b64_png();
+    let mut png2 = tiny_png();
+    png2.extend_from_slice(b"extra2");
+    let b64_2 = base64::engine::general_purpose::STANDARD.encode(&png2);
+    let mut png3 = tiny_png();
+    png3.extend_from_slice(b"extra3");
+    let b64_3 = base64::engine::general_purpose::STANDARD.encode(&png3);
+    let srv = MockServer::start(vec![(
+        "/v1/images/generations",
+        Reply::json(
+            200,
+            &format!(
+                r#"{{"created":1,"data":[{{"b64_json":"{b64}"}},{{"b64_json":"{b64_2}"}},{{"b64_json":"{b64_3}"}}]}}"#
+            ),
+        ),
+    )]);
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = req();
+    r.n = 3;
+    let out = api::generate_images(&format!("{}/v1", srv.base), KEY, &r, dir.path());
+
+    let recorded = &srv.recorded()[0];
+    let sent: serde_json::Value = serde_json::from_str(&recorded.body).unwrap();
+    assert_eq!(sent["n"], 3);
+    assert_eq!(out.images.len(), 3);
+}
+
+#[test]
+fn edit_images_multipart_single_and_multiple_with_mask() {
+    let b64 = b64_png();
+    let mut png2 = tiny_png();
+    png2.extend_from_slice(b"extra2");
+    let b64_2 = base64::engine::general_purpose::STANDARD.encode(&png2);
+    let srv1 = MockServer::start(vec![(
+        "/images/edits",
+        Reply::json(
+            200,
+            &format!(r#"{{"created":1,"data":[{{"b64_json":"{b64}"}}]}}"#),
+        ),
+    )]);
+    let srv2 = MockServer::start(vec![(
+        "/images/edits",
+        Reply::json(
+            200,
+            &format!(r#"{{"created":2,"data":[{{"b64_json":"{b64}"}},{{"b64_json":"{b64_2}"}}]}}"#),
+        ),
+    )]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let img1_path = dir.path().join("ref1.png");
+    let img2_path = dir.path().join("ref2.jpg");
+    let mask_path = dir.path().join("mask.png");
+    std::fs::write(&img1_path, tiny_png()).unwrap();
+    std::fs::write(&img2_path, tiny_png()).unwrap();
+    std::fs::write(&mask_path, tiny_png()).unwrap();
+
+    // 1 ref, no mask
+    let req1 = api::EditRequest {
+        model: "dall-e-2".into(),
+        prompt: "make it sunny".into(),
+        size: "1024x1024".into(),
+        n: 1,
+        references: vec![img1_path.clone()],
+        mask: None,
+    };
+    let out1 = api::edit_images(&srv1.base, KEY, &req1, dir.path());
+    assert_eq!(out1.images.len(), 1);
+    let r1 = &srv1.recorded()[0];
+    assert_eq!(r1.method, "POST");
+    assert_eq!(r1.path, "/images/edits");
+    assert!(
+        r1.headers
+            .get("content-type")
+            .unwrap()
+            .contains("multipart/form-data")
+    );
+    assert!(r1.body.contains("image"));
+    assert!(!r1.body.contains("image[]"));
+    assert!(!r1.body.contains("mask"));
+    assert!(r1.body.contains("model"));
+    assert!(r1.body.contains("dall-e-2"));
+
+    // 2 refs + mask
+    let req2 = api::EditRequest {
+        model: "dall-e-2".into(),
+        prompt: "blend with mask".into(),
+        size: "512x512".into(),
+        n: 2,
+        references: vec![img1_path, img2_path],
+        mask: Some(mask_path),
+    };
+    let out2 = api::edit_images(&srv2.base, KEY, &req2, dir.path());
+    assert_eq!(out2.images.len(), 2);
+    let r2 = &srv2.recorded()[0];
+    assert!(r2.body.contains("image[]"));
+    assert!(r2.body.contains("mask"));
+}
+
+#[test]
+fn generate_images_via_chat_responses_and_chat_completions() {
+    let b64 = b64_png();
+    // 1. OpenAI Responses with image_generation_call output
+    let srv_responses = MockServer::start(vec![(
+        "/responses",
+        Reply::json(
+            200,
+            &format!(
+                r#"{{
+                    "output_text": "Here is the image you requested:",
+                    "output": [
+                        {{
+                            "type": "image_generation_call",
+                            "result": "{b64}"
+                        }}
+                    ]
+                }}"#
+            ),
+        ),
+    )]);
+    let dir = tempfile::tempdir().unwrap();
+    let turn = api::ChatTurn {
+        role: Role::User,
+        text: "draw a cat".into(),
+        attachments: Vec::new(),
+    };
+    let chat_out = api::generate_images_via_chat(
+        ProviderKind::OpenAI,
+        &srv_responses.base,
+        KEY,
+        "chatgpt-4o",
+        std::slice::from_ref(&turn),
+        dir.path(),
+    );
+    assert_eq!(chat_out.outcome.images.len(), 1);
+    assert_eq!(
+        chat_out.assistant_text.as_deref(),
+        Some("Here is the image you requested:")
+    );
+    let r = &srv_responses.recorded()[0];
+    let sent: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(sent["stream"], false);
+
+    // 2. OpenAI Chat Completions with markdown data URI in message content + prose
+    let srv_chat = MockServer::start(vec![(
+        "/chat/completions",
+        Reply::json(
+            200,
+            &format!(
+                r#"{{"choices":[{{"message":{{"role":"assistant","content":"Certainly! Here is your cute kitten:\n\n![kitten](data:image/png;base64,{b64})\n\nIt is playing with a ball of yarn."}}}}]}}"#
+            ),
+        ),
+    )]);
+    let chat_out2 = api::generate_images_via_chat(
+        ProviderKind::OpenAIChat,
+        &srv_chat.base,
+        KEY,
+        "gpt-4o",
+        &[turn],
+        dir.path(),
+    );
+    assert_eq!(chat_out2.outcome.images.len(), 1);
+    assert_eq!(
+        chat_out2.assistant_text.as_deref(),
+        Some(
+            "Certainly! Here is your cute kitten:
+
+It is playing with a ball of yarn."
+        )
+    );
+}
+
+fn start_seq_server(
+    responses: Vec<(u16, String)>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let captured = bodies.clone();
+    std::thread::spawn(move || {
+        for (status, reply_body) in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break raw.len();
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let header_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+            let content_len: usize = header_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while raw.len() < header_end + content_len {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let body_str = String::from_utf8_lossy(&raw[header_end..]).to_string();
+            captured.lock().unwrap().push(body_str);
+            let resp = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_body}",
+                reply_body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (base, bodies)
+}
+
+#[test]
+fn image_endpoints_retry_without_response_format_on_400() {
+    let b64 = b64_png();
+    let ok_json = format!(r#"{{"data":[{{"b64_json":"{b64}"}}]}}"#);
+    let err_400 = r#"{"error":{"message":"Unknown parameter: 'response_format'."}}"#.to_string();
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. /images/generations retries cleanly without response_format
+    let (gen_base, gen_bodies) =
+        start_seq_server(vec![(400, err_400.clone()), (200, ok_json.clone())]);
+    let out = api::generate_images(&gen_base, KEY, &req(), dir.path());
+    assert_eq!(out.images.len(), 1);
+    assert!(out.error.is_none());
+    let recorded = gen_bodies.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert!(recorded[0].contains("response_format"));
+    assert!(!recorded[1].contains("response_format"));
+
+    // 2. /images/edits retries cleanly without response_format
+    let ref_path = dir.path().join("ref.png");
+    std::fs::write(&ref_path, tiny_png()).unwrap();
+    let (edit_base, edit_bodies) = start_seq_server(vec![(400, err_400), (200, ok_json)]);
+    let edit_out = api::edit_images(
+        &edit_base,
+        KEY,
+        &api::EditRequest {
+            model: "gpt-image-1".into(),
+            prompt: "make brighter".into(),
+            size: "1024x1024".into(),
+            n: 1,
+            references: vec![ref_path],
+            mask: None,
+        },
+        dir.path(),
+    );
+    assert_eq!(edit_out.images.len(), 1);
+    assert!(edit_out.error.is_none());
+    let edit_rec = edit_bodies.lock().unwrap();
+    assert_eq!(edit_rec.len(), 2);
+    assert!(edit_rec[0].contains("response_format"));
+    assert!(!edit_rec[1].contains("response_format"));
+}
+
+#[test]
+fn chat_image_mode_sends_tools_and_modalities_with_fallback() {
+    let b64 = b64_png();
+    let dir = tempfile::tempdir().unwrap();
+    let turn = api::ChatTurn {
+        role: Role::User,
+        text: "draw a mountain".into(),
+        attachments: Vec::new(),
+    };
+
+    // 1. OpenAI Responses includes tools: [{"type": "image_generation"}]
+    let srv_resp = MockServer::start(vec![(
+        "/responses",
+        Reply::json(
+            200,
+            &format!(r#"{{"output":[{{"type":"image_generation_call","result":"{b64}"}}]}}"#),
+        ),
+    )]);
+    let out = api::generate_images_via_chat(
+        ProviderKind::OpenAI,
+        &srv_resp.base,
+        KEY,
+        "gpt-4o",
+        std::slice::from_ref(&turn),
+        dir.path(),
+    );
+    assert_eq!(out.outcome.images.len(), 1);
+    let sent: serde_json::Value = serde_json::from_str(&srv_resp.recorded()[0].body).unwrap();
+    assert_eq!(sent["tools"][0]["type"], "image_generation");
+
+    // 2. OpenAI Chat Completions sends modalities and falls back on 400 rejecting modalities
+    let ok_chat = format!(
+        r#"{{"choices":[{{"message":{{"content":"![img](data:image/png;base64,{b64})"}}}}]}}"#
+    );
+    let (chat_base, chat_bodies) = start_seq_server(vec![
+        (
+            400,
+            r#"{"error":{"message":"Unrecognized field: modalities"}}"#.into(),
+        ),
+        (200, ok_chat),
+    ]);
+    let out2 = api::generate_images_via_chat(
+        ProviderKind::OpenAIChat,
+        &chat_base,
+        KEY,
+        "gemini-2.5-flash-image",
+        &[turn],
+        dir.path(),
+    );
+    assert_eq!(out2.outcome.images.len(), 1);
+    let rec = chat_bodies.lock().unwrap();
+    assert_eq!(rec.len(), 2);
+    assert!(rec[0].contains("modalities"));
+    assert!(!rec[1].contains("modalities"));
+}
+
+// multimodal-chat-and-image-edit AC-008 / BN-006
+#[test]
+fn m5_chat_retry_missing_attachment_never_calls_provider() {
+    use imageclient::{
+        core::{AppCore, NoopNotifier},
+        db::{Db, NewAttachment},
+        storage::AttachmentKind,
+    };
+    let srv = MockServer::start(vec![]);
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = Db::open(&dir.path().join("orders.db")).unwrap();
+    let pid = db
+        .add_provider("库存分析", &srv.base, KEY, ProviderKind::OpenAI)
+        .unwrap();
+    db.set_provider_models(pid, &["text".into()]).unwrap();
+    let cid = db.create_conversation(1).unwrap().id;
+    let att = NewAttachment {
+        kind: AttachmentKind::Text,
+        filename: "库存.csv".into(),
+        mime_type: "text/plain".into(),
+        local_path: dir.path().join("库存.csv").display().to_string(),
+        size_bytes: 48,
+        width: None,
+        height: None,
+    };
+    let uid = db
+        .add_chat_user_with_attachments(cid, "按附件计算安全库存", pid, "text", "{}", &[att])
+        .unwrap();
+    let aid = db.add_chat_pending(cid).unwrap();
+    db.finish_chat(
+        aid,
+        Status::Success,
+        "日均出库12件，安全期2天，需24件。",
+        Some(200),
+        None,
+    )
+    .unwrap();
+    let saved = db.list_chat_messages(cid).unwrap();
+    let mut app = AppCore::new(db, None, std::sync::Arc::new(NoopNotifier));
+    app.retry_chat_user(uid);
+    assert!(!app.is_chatting());
+    assert_eq!(app.db.list_chat_messages(cid).unwrap(), saved);
+    assert!(app.banner.is_some());
+    assert!(srv.recorded().is_empty());
+}
+
+#[test]
+fn m5_retry_count_edit_prompt_validates_original_n_before_sending() {
+    use imageclient::{
+        core::{AppCore, NoopNotifier},
+        db::{Db, SentRequest},
+    };
+    let cases = [
+        (r#"{"n":3}"#, 3),
+        (r#"{"n":4}"#, 4),
+        ("{}", 1),
+        ("not-json", 1),
+        (r#"{"n":0}"#, 1),
+        (r#"{"n":5}"#, 1),
+        (r#"{"n":"3"}"#, 1),
+        (r#"{"n":1.5}"#, 1),
+    ];
+    let server = MockServer::start(
+        cases
+            .iter()
+            .map(|_| {
+                (
+                    "/images/generations",
+                    Reply::json(503, r#"{"error":"offline"}"#),
+                )
+            })
+            .collect(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = Db::open(&dir.path().join("labels.db")).unwrap();
+    let pid = db
+        .add_provider("仓储标识", &server.base, KEY, ProviderKind::OpenAI)
+        .unwrap();
+    db.set_provider_models(pid, &["labels".into()]).unwrap();
+    let mut app = AppCore::new(db, None, std::sync::Arc::new(NoopNotifier));
+    for (i, (raw, n)) in cases.into_iter().enumerate() {
+        let t = app.db.create_topic().unwrap();
+        let uid = app
+            .db
+            .add_user_message(
+                t.id,
+                "蓝色仓储标志",
+                &SentRequest {
+                    provider_id: pid,
+                    model_id: "labels".into(),
+                    size: "1024x1024".into(),
+                    request_json: raw.into(),
+                },
+            )
+            .unwrap();
+        app.reload_topics();
+        app.select_topic(Some(t.id));
+        app.set_image_count(2);
+        app.edit_and_retry_image(uid, "绿色冷藏区标志".into());
+        let start = std::time::Instant::now();
+        while app.is_generating() {
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.poll_jobs();
+        }
+        let wire: serde_json::Value = serde_json::from_str(&server.recorded()[i].body).unwrap();
+        assert_eq!(wire["n"], n, "{raw}");
+        assert_eq!(wire["prompt"], "绿色冷藏区标志");
+        assert_eq!(
+            app.db.list_messages(t.id).unwrap()[0]
+                .request_json
+                .as_deref(),
+            Some(raw)
+        );
     }
 }

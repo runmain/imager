@@ -2,6 +2,7 @@
 
 mod chat;
 pub mod drafts;
+pub mod export;
 mod generation;
 mod groups;
 #[cfg(test)]
@@ -9,17 +10,18 @@ mod tests;
 mod titles;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::api::{self, ChatOutcome, GenerationOutcome};
 use crate::db::{
-    Assistant, ChatMessage, Conversation, ConversationGroup, Db, Message, Provider, ProviderKind,
-    Settings, Topic, TopicGroup,
+    Assistant, ChatMessage, CmdQBehavior, Conversation, ConversationGroup, Db, ImageMode, Message,
+    Provider, ProviderKind, SearchHit, SearchKind, Settings, ThemePreference, Topic, TopicGroup,
 };
 use crate::{storage, title};
-pub use drafts::DraftStore;
+pub use drafts::{AttachmentDraftStore, DraftStore, ReferenceDraftStore};
 pub use groups::{GroupList, GroupRow};
 
 pub trait Notifier: Send + Sync + 'static {
@@ -123,6 +125,7 @@ pub enum CoreJob {
         topic_id: i64,
         assistant_id: i64,
         outcome: GenerationOutcome,
+        assistant_text: Option<String>,
     },
     Title {
         target: TitleFor,
@@ -131,6 +134,10 @@ pub enum CoreJob {
     },
     /// 聊天流式增量（`message_id` 为生成中的助手消息）。
     ChatDelta {
+        message_id: i64,
+        delta: String,
+    },
+    ChatThinkingDelta {
         message_id: i64,
         delta: String,
     },
@@ -167,11 +174,20 @@ pub struct AppCore {
     pub messages: Vec<Message>,
     pub topic_groups: Vec<TopicGroup>,
     pub topic_drafts: DraftStore,
+    pub topic_references_draft: ReferenceDraftStore,
+    pub image_mode: ImageMode,
+    pub image_count: u8,
+    /// 生图模式下，若当前话题已有历史生成图，续聊时默认自动携带上一张图走编辑接口。
+    pub image_carry_context: bool,
     pub chat_model: Option<(i64, String)>,
     pub chat_size: String,
     pub custom_width: String,
     pub custom_height: String,
     pub generating: HashSet<i64>,
+    /// 话题到生成中助手消息 ID 的映射，供停止生成与迟到结果隔离。
+    pending_generations: HashMap<i64, i64>,
+    image_retries: HashMap<i64, generation::ImageRetry>,
+    pub(crate) image_retry_prompt: Option<generation::ImageRetry>,
 
     pub assistants: Vec<Assistant>,
     pub talk_tab: TalkTab,
@@ -181,13 +197,21 @@ pub struct AppCore {
     pub chat_messages: Vec<ChatMessage>,
     pub conversation_groups: Vec<ConversationGroup>,
     pub conversation_drafts: DraftStore,
+    pub chat_attachments_draft: AttachmentDraftStore,
     pub talk_model: Option<(i64, String)>,
     /// 生成中的对话。
     pub chatting: HashSet<i64>,
     /// 生成中助手消息已收到的文本。
     pub streaming: HashMap<i64, String>,
+    /// 生成中助手消息已收到的推理/思考过程文本。
+    pub streaming_thinking: HashMap<i64, String>,
+    /// 对话对应的取消标志。
+    chat_cancels: HashMap<i64, Arc<AtomicBool>>,
     /// 对话到生成中回复的映射。删除非当前对话时也能马上停止接收该回复的增量。
     pending_replies: HashMap<i64, i64>,
+    chat_retries: HashMap<i64, chat::ChatRetry>,
+    pub(crate) retry_prompt: Option<chat::ChatRetry>,
+    next_preview_id: i64,
     /// 设置 → 助手 中选中的助手。
     pub settings_assistant: Option<i64>,
 
@@ -243,17 +267,26 @@ impl AppCore {
                 title_prompt: title::DEFAULT_TITLE_PROMPT.into(),
                 ui_font: None,
                 ui_font_size: crate::db::DEFAULT_UI_FONT_SIZE,
+                ui_theme: ThemePreference::Light,
+                cmd_q_behavior: CmdQBehavior::HideToTray,
             },
             topics: Vec::new(),
             current_topic: None,
             messages: Vec::new(),
             topic_groups: Vec::new(),
             topic_drafts: DraftStore::default(),
+            topic_references_draft: ReferenceDraftStore::default(),
+            image_mode: ImageMode::default(),
+            image_count: 1,
+            image_carry_context: true,
             chat_model: None,
             chat_size: DEFAULT_SIZE.into(),
             custom_width: "1024".into(),
             custom_height: "1024".into(),
             generating: HashSet::new(),
+            pending_generations: HashMap::new(),
+            image_retries: HashMap::new(),
+            image_retry_prompt: None,
             assistants: Vec::new(),
             talk_tab: TalkTab::Assistants,
             talk_assistant: None,
@@ -262,10 +295,16 @@ impl AppCore {
             chat_messages: Vec::new(),
             conversation_groups: Vec::new(),
             conversation_drafts: DraftStore::default(),
+            chat_attachments_draft: AttachmentDraftStore::default(),
             talk_model: None,
             chatting: HashSet::new(),
             streaming: HashMap::new(),
+            streaming_thinking: HashMap::new(),
+            chat_cancels: HashMap::new(),
             pending_replies: HashMap::new(),
+            chat_retries: HashMap::new(),
+            retry_prompt: None,
+            next_preview_id: -1,
             settings_assistant: None,
             selected_provider: None,
             show_key: false,
@@ -340,9 +379,17 @@ impl AppCore {
         self.providers.iter().find(|p| p.id == id)
     }
 
-    /// 生图可选模型：已启用的 OpenAI 类型供应商的保留模型（Claude 不支持生图接口）。
+    /// 生图可选模型：当 image_mode == Chat 时返回全部启用供应商的模型；当 Generate | Edit 时返回 OpenAI 兼容供应商的模型。
     pub fn available_models(&self) -> Vec<(i64, String, String)> {
-        self.enabled_models(|p| p.kind == ProviderKind::OpenAI)
+        self.models_for_image_mode(self.image_mode)
+    }
+
+    fn models_for_image_mode(&self, mode: ImageMode) -> Vec<(i64, String, String)> {
+        if mode == ImageMode::Chat {
+            self.enabled_models(|_| true)
+        } else {
+            self.enabled_models(|p| p.kind.is_openai_compatible())
+        }
     }
 
     /// 聊天可选模型：全部已启用供应商的保留模型，排除生图 / 视频模型。
@@ -366,16 +413,17 @@ impl AppCore {
             .collect()
     }
 
-    /// 当前模型选择不再可用（供应商禁用/删除、模型被移除）时回退到第一个可用模型。
+    /// 模式、供应商或模型变化后，只在原有选择不可用时回退。
+    fn image_model_for(&self, mode: ImageMode) -> Option<(i64, String)> {
+        let available = self.models_for_image_mode(mode);
+        self.chat_model
+            .clone()
+            .filter(|(p, m)| available.iter().any(|(id, _, name)| p == id && m == name))
+            .or_else(|| available.into_iter().next().map(|(p, _, m)| (p, m)))
+    }
+
     pub fn ensure_chat_model(&mut self) {
-        let available = self.available_models();
-        let valid = self
-            .chat_model
-            .as_ref()
-            .is_some_and(|(pid, m)| available.iter().any(|(p, _, am)| p == pid && am == m));
-        if !valid {
-            self.chat_model = available.first().map(|(p, _, m)| (*p, m.clone()));
-        }
+        self.chat_model = self.image_model_for(self.image_mode);
         self.ensure_talk_model();
     }
 
@@ -524,6 +572,58 @@ impl AppCore {
         self.save_settings();
     }
 
+    pub fn set_theme(&mut self, theme: ThemePreference) {
+        if self.settings.ui_theme == theme {
+            return;
+        }
+        self.settings.ui_theme = theme;
+        self.save_settings();
+    }
+
+    pub fn set_cmd_q_behavior(&mut self, behavior: CmdQBehavior) {
+        if self.settings.cmd_q_behavior == behavior {
+            return;
+        }
+        self.settings.cmd_q_behavior = behavior;
+        self.save_settings();
+    }
+
+    pub fn search(&self, query: &str) -> Vec<SearchHit> {
+        self.db.search(query, 50).unwrap_or_default()
+    }
+
+    pub fn jump_to_search_hit(&mut self, hit: &SearchHit) {
+        match hit.kind {
+            SearchKind::Topic => {
+                self.page = Page::Chat;
+                self.reload_topics();
+                self.select_topic(Some(hit.id));
+            }
+            SearchKind::Conversation => {
+                self.page = Page::Talk;
+                if let Some(aid) = hit.assistant_id {
+                    self.select_assistant(Some(aid));
+                }
+                self.talk_tab = TalkTab::Conversations;
+                self.select_conversation(Some(hit.id));
+            }
+        }
+    }
+
+    pub fn export_current_conversation(&self, path: &Path) -> Result<(), String> {
+        let Some(conv_id) = self.current_conversation else {
+            return Err("当前未选择对话，无法导出".into());
+        };
+        let Some(conv) = self.conversations.iter().find(|c| c.id == conv_id) else {
+            return Err("找不到当前对话".into());
+        };
+        let Some(assistant) = self.assistants.iter().find(|a| a.id == conv.assistant_id) else {
+            return Err("找不到对话所属助手".into());
+        };
+        let messages = self.db.list_chat_messages(conv_id)?;
+        export::export_conversation_to_path(path, conv, assistant, &messages)
+    }
+
     pub fn poll_jobs(&mut self) {
         while let Ok(job) = self.rx.try_recv() {
             match job {
@@ -568,8 +668,9 @@ impl AppCore {
                     topic_id,
                     assistant_id,
                     outcome,
+                    assistant_text,
                 } => {
-                    self.finish_generation(topic_id, assistant_id, outcome);
+                    self.finish_generation(topic_id, assistant_id, outcome, assistant_text);
                 }
                 CoreJob::Title {
                     target,
@@ -579,6 +680,14 @@ impl AppCore {
                 CoreJob::ChatDelta { message_id, delta } => {
                     if let Some(text) = self.streaming.get_mut(&message_id) {
                         text.push_str(&delta);
+                    }
+                }
+                CoreJob::ChatThinkingDelta { message_id, delta } => {
+                    if self.streaming.contains_key(&message_id) {
+                        self.streaming_thinking
+                            .entry(message_id)
+                            .or_default()
+                            .push_str(&delta);
                     }
                 }
                 CoreJob::ChatDone {
