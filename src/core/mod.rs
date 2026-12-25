@@ -188,6 +188,7 @@ pub struct AppCore {
     pending_generations: HashMap<i64, i64>,
     image_retries: HashMap<i64, generation::ImageRetry>,
     pub(crate) image_retry_prompt: Option<generation::ImageRetry>,
+    pub(crate) image_send_prompt: Option<generation::PendingImageSend>,
 
     pub assistants: Vec<Assistant>,
     pub talk_tab: TalkTab,
@@ -287,6 +288,7 @@ impl AppCore {
             pending_generations: HashMap::new(),
             image_retries: HashMap::new(),
             image_retry_prompt: None,
+            image_send_prompt: None,
             assistants: Vec::new(),
             talk_tab: TalkTab::Assistants,
             talk_assistant: None,

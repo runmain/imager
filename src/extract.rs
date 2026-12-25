@@ -227,6 +227,17 @@ pub fn strip_image_data_uris(text: &str) -> String {
     cleaned.join("\n")
 }
 
+/// 只处理请求快照中的文本，包括 Markdown、JSON 字符串中的内联文件。
+pub(crate) fn redact_data_uris(text: &str) -> std::borrow::Cow<'_, str> {
+    static EMBEDDED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)data:(?:[a-z0-9.+_-]+/[a-z0-9.+_-]+)?(?:;[^;,\s"<>]+)*;base64,[a-z0-9+/=_%-]+"#,
+        )
+        .unwrap()
+    });
+    EMBEDDED.replace_all(text, "[内联数据已省略]")
+}
+
 /// 把响应体中的字符串值里出现的 `from` 替换为 `to`；JSON 按字符串值替换并保持字段顺序，非 JSON 按文本替换。
 pub fn redact(body: &str, replacements: &[(String, String)]) -> String {
     if replacements.is_empty() {

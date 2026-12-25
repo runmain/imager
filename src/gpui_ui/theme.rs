@@ -24,6 +24,7 @@ pub const USER_BUBBLE: u32 = ACCENT_BG;
 pub const ASSISTANT_BUBBLE: u32 = 0xf8fafc;
 pub const ASSISTANT_BORDER: u32 = 0xe2e8f0;
 pub const CODE_BG: u32 = 0xf8f9fb;
+pub const INLINE_CODE_BG: u32 = 0xe9edf2;
 pub const CONTROL_RADIUS: f32 = 8.;
 pub const TOOLBAR_HEIGHT: f32 = 50.;
 pub const CONTROL_HEIGHT: f32 = 32.;
@@ -40,6 +41,7 @@ pub const DARK_BORDER_LIGHT: u32 = 0x222831;
 pub const DARK_TEXT: u32 = 0xe5e9f0;
 pub const DARK_MUTED: u32 = 0x94a3b8;
 pub const DARK_ACCENT_BG: u32 = 0x0f2e24;
+pub const DARK_ACCENT_TEXT: u32 = 0x6ee7b7;
 pub const DARK_HOVER_BG: u32 = 0x232a34;
 pub const DARK_ASSISTANT_BUBBLE: u32 = 0x1a2029;
 pub const DARK_ASSISTANT_BORDER: u32 = 0x2b3442;
@@ -69,6 +71,8 @@ pub fn surface(hex: u32, cx: &App) -> Hsla {
         ASSISTANT_BUBBLE => DARK_ASSISTANT_BUBBLE,
         ASSISTANT_BORDER => DARK_ASSISTANT_BORDER,
         CODE_BG => DARK_CODE_BG,
+        INLINE_CODE_BG => DARK_BORDER,
+        ACCENT_HOVER => DARK_ACCENT_TEXT,
         ERROR_BG => DARK_ERROR_BG,
         WARN_BG => DARK_WARN_BG,
         other => other,
@@ -98,10 +102,10 @@ pub(super) fn icon_button(
     Button::new(id)
         .custom(
             ButtonCustomVariant::new(cx)
-                .foreground(color(MUTED))
-                .hover(color(HOVER_BG))
+                .foreground(surface(MUTED, cx))
+                .hover(surface(HOVER_BG, cx))
                 .hover_foreground(color(ACCENT))
-                .active(color(ACCENT_BG)),
+                .active(surface(ACCENT_BG, cx)),
         )
         .size(px(28.))
         .px_0()
@@ -111,7 +115,7 @@ pub(super) fn icon_button(
         .tooltip(label)
 }
 
-pub(super) fn segmented_track() -> Div {
+pub(super) fn segmented_track(cx: &App) -> Div {
     div()
         .flex()
         .items_center()
@@ -119,11 +123,16 @@ pub(super) fn segmented_track() -> Div {
         .h(px(CONTROL_HEIGHT))
         .p(px(3.))
         .gap(px(2.))
-        .bg(color(BORDER_LIGHT))
+        .bg(surface(BORDER_LIGHT, cx))
         .rounded(px(9.))
 }
 
-pub(super) fn segment(id: &'static str, label: impl Into<SharedString>, selected: bool) -> Button {
+pub(super) fn segment(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    selected: bool,
+    cx: &App,
+) -> Button {
     let label = label.into();
     Button::new(id)
         .debug_selector(|| id.into())
@@ -133,7 +142,7 @@ pub(super) fn segment(id: &'static str, label: impl Into<SharedString>, selected
         .h(px(26.))
         .rounded(px(6.))
         .px(px(4.))
-        .text_color(color(MUTED))
+        .text_color(surface(MUTED, cx))
         .selected(selected)
         .aria_selected(selected)
         .child(
@@ -145,8 +154,8 @@ pub(super) fn segment(id: &'static str, label: impl Into<SharedString>, selected
                 .child(label),
         )
         .when(selected, |b| {
-            b.bg(color(CHAT_BG))
-                .text_color(color(ACCENT_HOVER))
+            b.bg(surface(CHAT_BG, cx))
+                .text_color(surface(ACCENT_HOVER, cx))
                 .shadow_xs()
         })
 }

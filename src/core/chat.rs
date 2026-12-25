@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{AppCore, CoreJob, TalkTab, TitleFor};
 use crate::api::{self, ChatOutcome, ChatParams};
-use crate::db::{ChatMessage, Provider, Role, Status};
+use crate::db::{ChatAttachment, ChatMessage, NewAttachment, Provider, Role, Status};
 
 pub(crate) struct ChatRetry {
     original: Vec<ChatMessage>,
@@ -12,7 +12,7 @@ pub(crate) struct ChatRetry {
     provider: Provider,
     model: String,
     wire: serde_json::Value,
-    request: String,
+    edited_attachments: Option<Vec<NewAttachment>>,
 }
 impl ChatRetry {
     pub(crate) fn affected(&self) -> usize {
@@ -60,7 +60,25 @@ impl AppCore {
             && let Some(&id) = self.pending_replies.get(&cid)
         {
             self.chat_messages = retry.original[..retry.index].to_vec();
-            self.chat_messages.push(retry.target.clone());
+            let mut preview = retry.target.clone();
+            if let Some(attachments) = &retry.edited_attachments {
+                preview.attachments = attachments
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| ChatAttachment {
+                        id: -(i as i64 + 1),
+                        message_id: preview.id,
+                        kind: a.kind,
+                        filename: a.filename.clone(),
+                        mime_type: a.mime_type.clone(),
+                        local_path: a.local_path.clone(),
+                        size_bytes: a.size_bytes,
+                        width: a.width,
+                        height: a.height,
+                    })
+                    .collect();
+            }
+            self.chat_messages.push(preview);
             self.chat_messages.push(ChatMessage {
                 id,
                 conversation_id: cid,
@@ -189,81 +207,48 @@ impl AppCore {
     // ---------- 聊天：附件管理 ----------
 
     pub fn add_chat_attachment_file(&mut self, path: &std::path::Path) -> bool {
-        let current_draft = self.chat_attachments_draft.get(self.current_conversation);
-        if current_draft.len() >= crate::storage::MAX_ATTACHMENTS_PER_MESSAGE {
-            self.report(format!(
-                "单条消息最多添加 {} 个附件",
-                crate::storage::MAX_ATTACHMENTS_PER_MESSAGE
-            ));
-            return false;
-        }
+        let draft = self.chat_attachments_draft.get(self.current_conversation);
+        let result = self.import_chat_attachment(draft, path);
+        self.push_chat_attachment(result)
+    }
 
-        let dir = self.db.attachments_dir();
-        let saved = match crate::storage::import_attachment_file(&dir, path) {
-            Ok(s) => s,
-            Err(err) => {
-                self.report(err);
-                return false;
-            }
-        };
-
-        let current_total = self
-            .chat_attachments_draft
-            .total_bytes(self.current_conversation);
-        if current_total + saved.size_bytes > crate::storage::MAX_TOTAL_ATTACHMENT_BYTES as u64 {
-            let _ = std::fs::remove_file(&saved.local_path);
-            self.report(format!(
-                "单条消息附件总大小不能超过 {} MB",
-                crate::storage::MAX_TOTAL_ATTACHMENT_BYTES / (1024 * 1024)
-            ));
-            return false;
-        }
-
-        let new_att = crate::db::NewAttachment {
-            kind: saved.kind,
-            filename: saved.filename,
-            mime_type: saved.mime_type,
-            local_path: saved.local_path.to_string_lossy().to_string(),
-            size_bytes: saved.size_bytes,
-            width: saved.width,
-            height: saved.height,
-        };
-        self.chat_attachments_draft
-            .push(self.current_conversation, new_att);
-        true
+    pub(crate) fn import_chat_attachment(
+        &self,
+        draft: &[NewAttachment],
+        path: &std::path::Path,
+    ) -> Result<NewAttachment, String> {
+        self.prepare_chat_attachment(draft, |dir, remaining| {
+            crate::storage::import_attachment_with_budget(dir, path, remaining)
+        })
     }
 
     pub fn add_chat_attachment_bytes(&mut self, filename: &str, bytes: &[u8]) -> bool {
-        let current_draft = self.chat_attachments_draft.get(self.current_conversation);
-        if current_draft.len() >= crate::storage::MAX_ATTACHMENTS_PER_MESSAGE {
-            self.report(format!(
-                "单条消息最多添加 {} 个附件",
-                crate::storage::MAX_ATTACHMENTS_PER_MESSAGE
+        let draft = self.chat_attachments_draft.get(self.current_conversation);
+        let result = self.prepare_chat_attachment(draft, |dir, remaining| {
+            crate::storage::check_attachment_budget(bytes.len() as u64, remaining)?;
+            crate::storage::save_attachment_bytes(dir, filename, bytes)
+        });
+        self.push_chat_attachment(result)
+    }
+
+    fn prepare_chat_attachment(
+        &self,
+        draft: &[NewAttachment],
+        save: impl FnOnce(&std::path::Path, u64) -> Result<crate::storage::SavedAttachment, String>,
+    ) -> Result<NewAttachment, String> {
+        use crate::storage::{MAX_ATTACHMENTS_PER_MESSAGE, MAX_TOTAL_ATTACHMENT_BYTES};
+        if draft.len() >= MAX_ATTACHMENTS_PER_MESSAGE {
+            return Err(format!(
+                "单条消息最多添加 {MAX_ATTACHMENTS_PER_MESSAGE} 个附件"
             ));
-            return false;
         }
-
-        let current_total = self
-            .chat_attachments_draft
-            .total_bytes(self.current_conversation);
-        if current_total + bytes.len() as u64 > crate::storage::MAX_TOTAL_ATTACHMENT_BYTES as u64 {
-            self.report(format!(
-                "单条消息附件总大小不能超过 {} MB",
-                crate::storage::MAX_TOTAL_ATTACHMENT_BYTES / (1024 * 1024)
-            ));
-            return false;
-        }
-
-        let dir = self.db.attachments_dir();
-        let saved = match crate::storage::save_attachment_bytes(&dir, filename, bytes) {
-            Ok(s) => s,
-            Err(err) => {
-                self.report(err);
-                return false;
-            }
-        };
-
-        let new_att = crate::db::NewAttachment {
+        let remaining = draft
+            .iter()
+            .fold(MAX_TOTAL_ATTACHMENT_BYTES as u64, |left, a| {
+                left.saturating_sub(a.size_bytes)
+            });
+        let saved = save(&self.db.attachments_dir(), remaining)?;
+        Ok(NewAttachment {
             kind: saved.kind,
             filename: saved.filename,
             mime_type: saved.mime_type,
@@ -271,10 +256,21 @@ impl AppCore {
             size_bytes: saved.size_bytes,
             width: saved.width,
             height: saved.height,
-        };
-        self.chat_attachments_draft
-            .push(self.current_conversation, new_att);
-        true
+        })
+    }
+
+    fn push_chat_attachment(&mut self, attachment: Result<NewAttachment, String>) -> bool {
+        match attachment {
+            Ok(a) => {
+                self.chat_attachments_draft
+                    .push(self.current_conversation, a);
+                true
+            }
+            Err(err) => {
+                self.report(err);
+                false
+            }
+        }
     }
 
     pub fn remove_chat_attachment(&mut self, index: usize) {
@@ -547,10 +543,24 @@ impl AppCore {
     }
 
     pub fn edit_and_resend_chat(&mut self, id: i64, text: String) {
-        self.prepare_chat_retry(id, Role::User, Some(text.trim().to_owned()));
+        self.prepare_chat_retry(id, Role::User, Some((text, None)));
     }
 
-    fn prepare_chat_retry(&mut self, id: i64, role: Role, edited: Option<String>) {
+    pub(crate) fn resend_chat_edit(
+        &mut self,
+        id: i64,
+        text: String,
+        attachments: Vec<NewAttachment>,
+    ) {
+        self.prepare_chat_retry(id, Role::User, Some((text, Some(attachments))));
+    }
+
+    fn prepare_chat_retry(
+        &mut self,
+        id: i64,
+        role: Role,
+        edited: Option<(String, Option<Vec<NewAttachment>>)>,
+    ) {
         let Some(cid) = self.current_conversation else {
             return;
         };
@@ -574,10 +584,16 @@ impl AppCore {
             return self.report("没有对应的用户消息");
         };
         let mut target = original[index].clone();
-        if let Some(text) = edited {
-            target.content = text;
-        }
-        if target.content.is_empty() && target.attachments.is_empty() {
+        let original_attachments: Vec<_> =
+            target.attachments.iter().map(NewAttachment::from).collect();
+        let edited_attachments = edited.and_then(|(text, attachments)| {
+            target.content = text.trim().to_owned();
+            attachments.filter(|a| *a != original_attachments)
+        });
+        let attachments = edited_attachments
+            .as_deref()
+            .unwrap_or(&original_attachments);
+        if target.content.trim().is_empty() && attachments.is_empty() {
             return self.report("请输入内容或保留附件");
         }
         let Some((pid, model)) = self.talk_model.clone() else {
@@ -617,23 +633,10 @@ impl AppCore {
             max_tokens: assistant.max_tokens,
             reasoning_effort: assistant.reasoning_effort.clone(),
         };
-        let attachments: Vec<_> = target
-            .attachments
-            .iter()
-            .map(|a| crate::db::NewAttachment {
-                kind: a.kind,
-                filename: a.filename.clone(),
-                mime_type: a.mime_type.clone(),
-                local_path: a.local_path.clone(),
-                size_bytes: a.size_bytes,
-                width: a.width,
-                height: a.height,
-            })
-            .collect();
         let history = api::build_multimodal_history(
             &original[..index],
             &target.content,
-            &attachments,
+            attachments,
             assistant.history_limit,
         );
         let (wire, redacted) = match api::chat_body_multimodal(
@@ -646,8 +649,7 @@ impl AppCore {
             Ok(b) => b,
             Err(err) => return self.report(err),
         };
-        let request = redacted.to_string();
-        target.request_json = Some(request.clone());
+        target.request_json = Some(redacted.to_string());
         target.provider_id = Some(provider.id);
         target.model_id = Some(model.clone());
         let retry = ChatRetry {
@@ -657,7 +659,7 @@ impl AppCore {
             provider,
             model,
             wire,
-            request,
+            edited_attachments,
         };
         if retry.affected() > 1
             || retry
@@ -754,7 +756,7 @@ impl AppCore {
                 &retry.target,
                 retry.provider.id,
                 &retry.model,
-                &retry.request,
+                retry.edited_attachments.as_deref(),
                 &outcome,
             ) {
                 self.report(err);

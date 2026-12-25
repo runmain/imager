@@ -273,7 +273,7 @@ pub fn render(
                                 .px(px(6.))
                                 .text_size(px(11.))
                                 .rounded_full()
-                                .bg(color(BORDER_LIGHT))
+                                .bg(surface(BORDER_LIGHT, cx))
                                 .child(count.to_string()),
                         )
                         .on_click(cx.listener(move |v, _, _, cx| v.toggle_group(scope, id, cx)))
@@ -342,13 +342,13 @@ pub fn render(
                 .w(px(240.))
                 .h_full()
                 .border_r_1()
-                .border_color(color(BORDER))
+                .border_color(surface(BORDER, cx))
         })
         // Chat owns the column and tab strip. Leave the remainder to its scrolling list.
         .when(scope == GroupScope::Chat, |d| d.flex_1().min_h_0().w_full())
         .flex()
         .flex_col()
-        .bg(color(PANEL_BG))
+        .bg(surface(PANEL_BG, cx))
         .child(header)
         .child(list)
         .into_any_element()
@@ -429,9 +429,11 @@ fn entry_row(entry: SidebarEntry, cx: &mut Context<ImagerView>) -> AnyElement {
         .h(px(34.))
         .rounded(px(CONTROL_RADIUS))
         .when(entry.selected, |d| {
-            d.bg(color(ACCENT_BG)).text_color(color(ACCENT))
+            d.bg(surface(ACCENT_BG, cx)).text_color(color(ACCENT))
         })
-        .when(!entry.selected, |d| d.hover(|d| d.bg(color(BORDER_LIGHT))))
+        .when(!entry.selected, |d| {
+            d.hover(|d| d.bg(surface(BORDER_LIGHT, cx)))
+        })
         .child(
             div()
                 .id(("select-entry", key))

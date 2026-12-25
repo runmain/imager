@@ -340,6 +340,74 @@ fn long_input_can_send_on_both_pages_at_minimum_size(cx: &mut TestAppContext) {
     assert_eq!(server.recorded().len(), 2);
 }
 
+// multimodal-chat-and-image-edit §8.4 / BN-005：附件条不能占用末行或操作区。
+#[gpui::test]
+fn m5_desktop_small_composer_with_long_draft_and_files(cx: &mut TestAppContext) {
+    let mut ui = Ui::new(cx, |db| {
+        let mut settings = db.load_settings().unwrap();
+        settings.ui_font_size = 18;
+        db.save_settings(&settings).unwrap();
+    });
+    ui.cx.simulate_resize(size(px(900.), px(600.)));
+    let text = "根据库存、交期及安全库存逐项核对采购箱数。\n".repeat(15);
+    for (scope, bar, remove, send) in [
+        (
+            ComposerScope::Chat,
+            "chat-draft-attachments",
+            "chat-remove-attachment-0",
+            "chat-send",
+        ),
+        (
+            ComposerScope::Image,
+            "image-draft-references",
+            "image-remove-ref-0",
+            "image-send",
+        ),
+    ] {
+        match scope {
+            ComposerScope::Chat => ui.chat(),
+            ComposerScope::Image => ui.click("nav-image"),
+        }
+        ui.view.update(&mut ui.cx, |v, cx| {
+            match scope {
+                ComposerScope::Chat => {
+                    assert!(v.core.add_chat_attachment_bytes("stock.csv", b"stock\n60"));
+                }
+                ComposerScope::Image => {
+                    v.core.set_image_mode(imageclient::db::ImageMode::Edit);
+                    assert!(v.core.add_topic_reference_bytes("box.png", &tiny_png()));
+                }
+            }
+            cx.notify();
+        });
+        ui.draw();
+        ui.paste(scope, &text);
+        let chips = ui.bounds(bar);
+        let action = ui.bounds(send);
+        ui.view.read_with(&ui.cx, |v, cx| {
+            let input = v.composer(scope).read(cx).input.read(cx);
+            let bounds = input.input_bounds();
+            let (mut caret, _) = input.cursor_layout().unwrap();
+            caret.origin.y += input.scroll_offset().y;
+            assert!(input.scroll_offset().y < px(0.));
+            assert!(
+                bounds.top() >= chips.bottom(),
+                "{scope:?}: {bounds:?} / {caret:?} 与附件条 {chips:?} 重叠，按钮 {action:?}"
+            );
+            assert!(
+                bounds.bottom() <= action.top() && caret.bottom() <= action.top(),
+                "{scope:?}: {bounds:?} / {caret:?} 与操作区 {action:?} 重叠"
+            );
+            assert!(caret.top() >= bounds.top() - px(2.));
+            assert!(caret.bottom() <= bounds.bottom() + px(2.));
+        });
+        ui.click(remove);
+        assert!(ui.cx.debug_bounds(bar).is_none());
+        assert_eq!(ui.draft(scope), text);
+        ui.bounds(send);
+    }
+}
+
 // AC-002 / BN-002：通过侧栏切换、删除，再以“新建”创建不同 ID。
 #[gpui::test]
 fn sidebar_switch_delete_and_new_reset_only_the_deleted_draft(cx: &mut TestAppContext) {
@@ -1705,7 +1773,15 @@ fn m1_chat_stop_regenerate_edit_resend_and_delete(cx: &mut TestAppContext) {
     ui.draw();
     ui.click("chat-edit-1");
     ui.cx.update(|w, cx| {
-        let (_, editor) = ui.view.read(cx).chat_state.editing_message.clone().unwrap();
+        let editor = ui
+            .view
+            .read(cx)
+            .chat_state
+            .editing_message
+            .as_ref()
+            .unwrap()
+            .editor
+            .clone();
         editor.update(cx, |i, cx| {
             i.focus(w, cx);
             i.replace_text_in_range(
@@ -2039,6 +2115,7 @@ fn m4_search_export_theme_and_shortcuts(cx: &mut TestAppContext) {
     });
     let md = std::fs::read_to_string(&export_path).unwrap();
     assert!(md.contains("# 锁优化笔记"));
+    assert!(md.contains("- 导出时间："));
     assert!(md.contains("架构师"));
     assert!(md.contains("<details>"));
     assert!(md.contains("分析写者优先级"));
@@ -2705,4 +2782,288 @@ fn m5_carry_off_blocks_empty_edit_and_sends_no_chat_history(cx: &mut TestAppCont
     ui.click("image-carry-context");
     ui.bounds("image-auto-prev-hint");
     ui.bounds("image-effective-mode");
+}
+
+#[gpui::test]
+fn m5_desktop_search_explanation_opens_topic(cx: &mut TestAppContext) {
+    use imageclient::db::{AssistantResult, SentRequest};
+    let mut ui = Ui::new(cx, |db| {
+        let tid = db.create_topic().unwrap().id;
+        let pid = db
+            .add_provider("仓储设计", "", "", ProviderKind::OpenAI)
+            .unwrap();
+        let uid = db
+            .add_user_message(
+                tid,
+                "包装箱配色",
+                &SentRequest {
+                    provider_id: pid,
+                    model_id: "img".into(),
+                    size: "1024x1024".into(),
+                    request_json: "{}".into(),
+                },
+            )
+            .unwrap();
+        let reply = db.add_pending_assistant(tid, uid).unwrap();
+        db.finish_assistant_ex(
+            reply,
+            &AssistantResult {
+                status: Status::Success,
+                http_status: None,
+                response_body: None,
+                error: None,
+                images: vec![],
+                failures: vec![],
+            },
+            Some("橙色批次签用来标记待检品"),
+        )
+        .unwrap();
+        db.create_topic().unwrap();
+    });
+    ui.key("cmd-2");
+    ui.key("cmd-k");
+    ui.cx.simulate_input("橙色批次签");
+    ui.draw();
+    ui.click("search-hit-0");
+    assert_eq!(ui.read(|c| c.current_topic), Some(1));
+    assert_eq!(ui.read(|c| c.page), imageclient::core::Page::Chat);
+    assert!(ui.cx.debug_bounds("search-modal").is_none());
+}
+
+// multimodal-chat-and-image-edit AC-015 / BN-005
+#[gpui::test]
+fn m5_desktop_modal_shortcuts_keep_the_top_layer(cx: &mut TestAppContext) {
+    use imageclient::core::Page;
+    let mut ui = Ui::new(cx, |db| {
+        db.create_topic().unwrap();
+    });
+    ui.key("cmd-k");
+    ui.bounds("search-modal");
+    for keys in ["cmd-,", "cmd-2", "cmd-n"] {
+        ui.key(keys);
+        assert_eq!(ui.read(|c| c.page), Page::Chat);
+        ui.bounds("search-modal");
+    }
+    ui.key("cmd-k");
+    assert!(ui.cx.debug_bounds("search-modal").is_none());
+    ui.click("new-group");
+    ui.cx.simulate_input("包装方案");
+    ui.key("cmd-k");
+    assert!(ui.view.read_with(&ui.cx, |v, _| v.create_group.is_some()));
+    assert!(ui.cx.debug_bounds("search-modal").is_none());
+    ui.key("cmd-w");
+    assert!(!ui.view.read_with(&ui.cx, |v, _| v.has_modal()));
+    assert_eq!(ui.read(|c| c.current_topic), Some(1));
+    assert_eq!(ui.read(|c| c.topics.len()), 1);
+
+    let path = ui.dir.path().join("包装预览.png");
+    std::fs::write(&path, tiny_png()).unwrap();
+    ui.view.update(&mut ui.cx, |v, cx| {
+        v.open_viewer(path.display().to_string(), cx)
+    });
+    ui.draw();
+    ui.key("cmd-,");
+    ui.bounds("viewer-panel");
+    ui.key("cmd-w");
+    assert!(ui.cx.debug_bounds("viewer-panel").is_none());
+    assert_eq!(ui.read(|c| c.current_topic), Some(1));
+
+    ui.key("cmd-,");
+    ui.click("add-provider");
+    let n = ui.read(|c| c.conversations.len());
+    for keys in ["cmd-n", "cmd-k", "cmd-1"] {
+        ui.key(keys);
+        assert_eq!(ui.read(|c| c.page), Page::Settings);
+        assert!(ui.read(|c| c.new_provider.is_some()));
+        assert!(ui.cx.debug_bounds("search-modal").is_none());
+    }
+    ui.key("cmd-w");
+    assert!(ui.read(|c| c.new_provider.is_none()));
+    assert_eq!(ui.read(|c| c.conversations.len()), n);
+}
+
+// multimodal-chat-and-image-edit AC-014 / BN-005
+#[gpui::test]
+fn m5_desktop_dark_cards_and_raw_request(cx: &mut TestAppContext) {
+    let mut ui = Ui::new(cx, |db| {
+        let pid = db
+            .add_provider(
+                "库存分析",
+                "https://example.invalid",
+                "",
+                ProviderKind::OpenAI,
+            )
+            .unwrap();
+        let c = db.create_conversation(1).unwrap();
+        db.add_chat_user(
+            c.id,
+            "现有 60 件，目标 84 件，需要补多少？",
+            pid,
+            "chat",
+            r#"{"model":"chat"}"#,
+        )
+        .unwrap();
+        let reply = db.add_chat_pending(c.id).unwrap();
+        db.finish_chat_ex(
+            reply,
+            Status::Success,
+            "建议补货 **24 件**。",
+            Some(200),
+            None,
+            "目标库存减去现有库存。",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    });
+    // 有边框的卡片最后一层是透明填充，检查同尺寸的实际底色。
+    let assert_card = |ui: &mut Ui, name, expected| {
+        let bounds = ui.bounds(name);
+        ui.cx.update(|w, _| {
+            assert!(
+                w.painted_quads()
+                    .iter()
+                    .any(|q| q.bounds == bounds.scale(w.scale_factor())
+                        && q.background.as_solid() == Some(theme::color(expected))),
+                "{name}"
+            );
+        });
+    };
+    for (name, panel, code) in [
+        ("theme-dark", theme::DARK_CHAT_BG, theme::DARK_CODE_BG),
+        ("theme-light", theme::CHAT_BG, theme::CODE_BG),
+    ] {
+        ui.key("cmd-,");
+        ui.click("settings-preferences");
+        ui.click(name);
+        ui.key("cmd-2");
+        ui.click("assistants");
+        assert_card(&mut ui, "chat-assistant-1", panel);
+        ui.click("chat-assistant-1");
+        ui.click("select-entry-1");
+        if ui.cx.debug_bounds("chat-raw-request").is_none() {
+            ui.click("chat-raw-toggle");
+        }
+        assert_card(&mut ui, "chat-raw-request", code);
+    }
+}
+
+// multimodal-chat-and-image-edit AC-013 / BN-003, BN-009
+#[gpui::test]
+fn m5_attachment_edit_isolated_cancel_and_empty_guard(cx: &mut TestAppContext) {
+    use imageclient::db::NewAttachment;
+    let mut ui = Ui::new(cx, |db| {
+        let pid = db
+            .add_provider(
+                "库存分析",
+                "https://example.invalid",
+                "",
+                ProviderKind::OpenAI,
+            )
+            .unwrap();
+        let cid = db.create_conversation(1).unwrap().id;
+        let saved = imageclient::storage::save_attachment_bytes(
+            &db.attachments_dir(),
+            "inventory.csv",
+            b"stock,days\n60,5",
+        )
+        .unwrap();
+        db.add_chat_user_with_attachments(
+            cid,
+            "",
+            pid,
+            "chat",
+            "{}",
+            &[NewAttachment {
+                kind: saved.kind,
+                filename: saved.filename,
+                mime_type: saved.mime_type,
+                local_path: saved.local_path.display().to_string(),
+                size_bytes: saved.size_bytes,
+                width: None,
+                height: None,
+            }],
+        )
+        .unwrap();
+    });
+    ui.chat();
+    ui.paste(ComposerScope::Chat, "下周到货时间有变化吗？");
+    ui.view.update(&mut ui.cx, |v, cx| {
+        assert!(
+            v.core
+                .add_chat_attachment_bytes("next.txt", "下周三到货".as_bytes())
+        );
+        cx.notify();
+    });
+    ui.draw();
+    let original = ui.reopen().list_chat_messages(1).unwrap();
+    ui.click("chat-edit-1");
+    ui.bounds("chat-edit-add");
+    ui.click("chat-edit-remove-0");
+    ui.click("chat-edit-save");
+    ui.bounds("chat-edit-cancel");
+    ui.bounds("banner-message");
+    ui.click("chat-edit-cancel");
+    assert_eq!(ui.reopen().list_chat_messages(1).unwrap(), original);
+    assert!(Path::new(&original[0].attachments[0].local_path).exists());
+    ui.click("chat-edit-1");
+    ui.bounds("chat-edit-remove-0");
+    ui.bounds("chat-remove-attachment-0");
+    assert_eq!(ui.draft(ComposerScope::Chat), "下周到货时间有变化吗？");
+    assert_eq!(
+        ui.read(|c| c.chat_attachments_draft.get(Some(1))[0].filename.clone()),
+        "next.txt"
+    );
+}
+
+// multimodal-chat-and-image-edit §8.3 / AC-013：真实磁盘缓存，无需访问网络。
+#[gpui::test]
+fn m5_inline_disk_hit_preview_and_conversation_isolation(cx: &mut TestAppContext) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let url = "https://course.invalid/stock.png";
+    let mut ui = Ui::new(cx, |db| {
+        let mut hash = DefaultHasher::new();
+        url.hash(&mut hash);
+        let dir = db.attachments_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!("md_inline_{:016x}.png", hash.finish())),
+            tiny_png(),
+        )
+        .unwrap();
+        for text in [
+            format!("![库存清单]({url})"),
+            "![不可访问](http://127.0.0.1:1/stock.png)".to_owned(),
+        ] {
+            let cid = db.create_conversation(1).unwrap().id;
+            let mid = db.add_chat_pending(cid).unwrap();
+            db.finish_chat(mid, Status::Success, &text, None, None)
+                .unwrap();
+        }
+    });
+    ui.chat();
+    ui.click("select-entry-1");
+    ui.wait_for("缓存图应离线可见", |u| {
+        u.cx.debug_bounds("md-image").is_some()
+    });
+    ui.click("md-image");
+    ui.bounds("viewer-panel");
+    ui.key("escape");
+    ui.click("select-entry-2");
+    ui.wait_for("失败时可打开原链接", |u| {
+        u.cx.debug_bounds("md-image-link").is_some()
+    });
+    assert!(ui.cx.debug_bounds("md-image").is_none());
+    ui.click("md-image-link");
+    assert_eq!(
+        ui.cx.opened_url().as_deref(),
+        Some("http://127.0.0.1:1/stock.png")
+    );
+    ui.click("select-entry-1");
+    ui.wait_for("重进会话应复用缓存", |u| {
+        u.cx.debug_bounds("md-image").is_some()
+    });
+    assert!(ui.cx.debug_bounds("md-image-link").is_none());
+    assert_eq!(ui.reopen().attachments_dir().read_dir().unwrap().count(), 1);
 }

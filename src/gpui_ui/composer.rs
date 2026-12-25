@@ -1,6 +1,6 @@
 //! 生图与聊天独立保存编辑器。全宽 Textarea 自行滚动，悬浮操作独占底部安全区。
 use gpui::{
-    App, ClipboardEntry, Div, Entity, ExternalPaths, Focusable, KeyDownEvent, Window, div,
+    App, ClipboardEntry, ClipboardItem, Div, Entity, ExternalPaths, Focusable, Window, div,
     prelude::*, px,
 };
 use gpui_component::{
@@ -15,6 +15,7 @@ use crate::db::ImageMode;
 use crate::storage::AttachmentKind;
 use gpui::img;
 
+const CHIP_BAR_HEIGHT: f32 = 36.;
 const SEND_HEIGHT: f32 = 28.;
 const SEND_BOTTOM: f32 = 8.;
 const SAFE_AREA: f32 = SEND_HEIGHT + SEND_BOTTOM + 2.;
@@ -68,10 +69,9 @@ fn line_height(cx: &App) -> f32 {
 }
 
 // Textarea 用行数作为内部最小高度，因而仅裁剪外框会让末行落在视口外。
-fn row_limit(window: &Window, cx: &App) -> usize {
-    let available = input_max_height(window.viewport_size().height.into())
-        - 2. * f32::from(Size::default().input_py());
-    ((available / line_height(cx)).floor() as usize).max(3)
+fn row_limit(editor_height: f32, cx: &App) -> usize {
+    let available = editor_height - 2. * f32::from(Size::default().input_py());
+    ((available / line_height(cx)).floor() as usize).max(1)
 }
 
 impl Composer {
@@ -82,14 +82,14 @@ impl Composer {
         cx: &mut Context<ImagerView>,
     ) -> Entity<Self> {
         let (drafts, key) = scope.drafts(core);
-        let max_rows = row_limit(window, cx);
+        let max_rows = row_limit(input_max_height(window.viewport_size().height.into()), cx);
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder(match scope {
                     ComposerScope::Image => "描述想生成的图片…",
                     ComposerScope::Chat => "输入消息…",
                 })
-                .auto_grow(3, max_rows)
+                .auto_grow(3.min(max_rows), max_rows)
                 .submit_on_enter(true)
                 .default_value(drafts.get(key).to_owned())
         });
@@ -138,6 +138,78 @@ impl Composer {
     }
 }
 
+pub(super) fn attachment_chips(
+    chat_attachments: &[crate::db::NewAttachment],
+    editing: bool,
+    cx: &Context<ImagerView>,
+) -> impl IntoElement + use<> {
+    let row_id = if editing {
+        "chat-edit-attachments"
+    } else {
+        "chat-draft-attachments"
+    };
+    div()
+        .id(row_id)
+        .debug_selector(move || row_id.into())
+        .w_full()
+        .h(px(CHIP_BAR_HEIGHT))
+        .px(px(10.))
+        .pt(px(6.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .overflow_x_scroll()
+        .children(chat_attachments.iter().enumerate().map(|(idx, att)| {
+            let tag = match att.kind {
+                AttachmentKind::Image => "图",
+                AttachmentKind::Pdf => "PDF",
+                AttachmentKind::Text => "文",
+            };
+            div()
+                .id(("chat-draft-att", idx))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .px(px(8.))
+                .h(px(26.))
+                .rounded(px(6.))
+                .bg(surface(PANEL_BG, cx))
+                .border_1()
+                .border_color(surface(BORDER, cx))
+                .text_size(px(12.))
+                .child(div().text_color(surface(ACCENT_HOVER, cx)).child(tag))
+                .child(div().max_w(px(140.)).truncate().child(att.filename.clone()))
+                .child(
+                    Button::new(("chat-remove-att", idx))
+                        .debug_selector(move || {
+                            if editing {
+                                format!("chat-edit-remove-{idx}")
+                            } else {
+                                format!("chat-remove-attachment-{idx}")
+                            }
+                        })
+                        .ghost()
+                        .size(px(18.))
+                        .px_0()
+                        .accessibility_label("移除附件")
+                        .child("×")
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if editing {
+                                if let Some(edit) = &mut v.chat_state.editing_message
+                                    && idx < edit.attachments.len()
+                                {
+                                    edit.attachments.remove(idx);
+                                }
+                            } else {
+                                v.core.remove_chat_attachment(idx);
+                            }
+                            cx.notify();
+                        })),
+                )
+        }))
+}
+
 impl ImagerView {
     pub fn composer(&self, scope: ComposerScope) -> &Entity<Composer> {
         match scope {
@@ -147,27 +219,18 @@ impl ImagerView {
     }
 
     pub fn sync_composers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let limit = row_limit(window, cx);
         for scope in [ComposerScope::Image, ComposerScope::Chat] {
             let (store, key) = scope.drafts(&self.core);
             let composer = self.composer(scope);
-            let state = composer.read(cx);
-            if state.last_synced_revision == store.revision && state.max_rows == limit {
-                continue;
-            }
-            composer.update(cx, |state, cx| {
-                state.input.update(cx, |input, cx| {
-                    if state.last_synced_revision != store.revision {
-                        // set_value 同时重置选区、滚动和撤销栈，且不发出 Change。
+            if composer.read(cx).last_synced_revision != store.revision {
+                composer.update(cx, |state, cx| {
+                    // set_value 同时重置选区、滚动和撤销栈，且不发出 Change。
+                    state.input.update(cx, |input, cx| {
                         input.set_value(store.get(key).to_owned(), window, cx);
-                        state.last_synced_revision = store.revision;
-                    }
-                    if state.max_rows != limit {
-                        input.set_auto_grow(3, limit, cx);
-                        state.max_rows = limit;
-                    }
+                    });
+                    state.last_synced_revision = store.revision;
                 });
-            });
+            }
         }
     }
 
@@ -190,12 +253,13 @@ impl ImagerView {
         cx.notify();
     }
 
-    pub fn paste_clipboard_image_for_chat(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(item) = cx.read_from_clipboard() else {
-            return false;
-        };
-        let image = item.entries.into_iter().find_map(|entry| match entry {
-            ClipboardEntry::Image(img) => Some(img),
+    fn paste_clipboard_item_for_chat(
+        &mut self,
+        item: &ClipboardItem,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let image = item.entries.iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(img) => Some(img.clone()),
             _ => None,
         });
         let Some(image) = image else {
@@ -214,15 +278,55 @@ impl ImagerView {
         added
     }
 
+    pub fn paste_clipboard_image_for_chat(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        self.paste_clipboard_item_for_chat(&item, cx)
+    }
+
     pub fn pick_chat_attachments(&mut self, cx: &mut Context<Self>) {
+        self.pick_chat_files(None, cx);
+    }
+
+    pub(super) fn pick_chat_files(
+        &mut self,
+        editor: Option<Entity<TextareaState>>,
+        cx: &mut Context<Self>,
+    ) {
+        let conversation = self.core.current_conversation;
+        let assistant = self.core.talk_assistant;
         let pick = cx
             .background_executor()
             .spawn(async { rfd::FileDialog::new().pick_files() });
         cx.spawn(async move |view, cx| {
             if let Some(paths) = pick.await {
                 let _ = view.update(cx, |v, cx| {
-                    for path in paths {
-                        v.core.add_chat_attachment_file(&path);
+                    if conversation != v.core.current_conversation
+                        || assistant != v.core.talk_assistant
+                    {
+                        return;
+                    }
+                    if let Some(editor) = editor {
+                        // 文件对话框返回时，原来的编辑器可能已取消或已被替换。
+                        let Some(edit) = v
+                            .chat_state
+                            .editing_message
+                            .as_mut()
+                            .filter(|e| e.editor == editor)
+                        else {
+                            return;
+                        };
+                        for path in paths {
+                            match v.core.import_chat_attachment(&edit.attachments, &path) {
+                                Ok(file) => edit.attachments.push(file),
+                                Err(error) => v.core.report(error),
+                            }
+                        }
+                    } else {
+                        for path in paths {
+                            v.core.add_chat_attachment_file(&path);
+                        }
                     }
                     cx.notify();
                 });
@@ -231,12 +335,13 @@ impl ImagerView {
         .detach();
     }
 
-    pub fn paste_clipboard_image_for_topic(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(item) = cx.read_from_clipboard() else {
-            return false;
-        };
-        let image = item.entries.into_iter().find_map(|entry| match entry {
-            ClipboardEntry::Image(img) => Some(img),
+    fn paste_clipboard_item_for_topic(
+        &mut self,
+        item: &ClipboardItem,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let image = item.entries.iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(img) => Some(img.clone()),
             _ => None,
         });
         let Some(image) = image else {
@@ -256,6 +361,13 @@ impl ImagerView {
         }
         cx.notify();
         added
+    }
+
+    pub fn paste_clipboard_image_for_topic(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        self.paste_clipboard_item_for_topic(&item, cx)
     }
 
     pub fn pick_topic_references(&mut self, cx: &mut Context<Self>) {
@@ -313,8 +425,6 @@ impl ImagerView {
             ComposerScope::Chat => ("chat-composer", "chat-send", "消息内容"),
         };
         let height = window.viewport_size().height.into();
-        let input = &self.composer(scope).read(cx).input;
-        let focused = input.focus_handle(cx).is_focused(window);
         let image_input = (scope == ComposerScope::Image).then(|| self.core.image_input());
         let blocker = match &image_input {
             Some(input) => self.core.send_blocker_for(input),
@@ -335,8 +445,21 @@ impl ImagerView {
         let topic_mask = image_input.as_ref().and_then(|i| i.mask.as_ref());
         let has_chip_bar =
             !chat_attachments.is_empty() || !topic_refs.is_empty() || topic_mask.is_some();
-        let att_bar_height = if has_chip_bar { 36. } else { 0. };
-        let editor = Textarea::new(input)
+        let att_bar_height = if has_chip_bar { CHIP_BAR_HEIGHT } else { 0. };
+        let editor_height = (input_max_height(height) - att_bar_height).max(40.);
+        let limit = row_limit(editor_height, cx);
+        let composer = self.composer(scope);
+        if composer.read(cx).max_rows != limit {
+            composer.update(cx, |state, cx| {
+                state.input.update(cx, |input, cx| {
+                    input.set_auto_grow(3.min(limit), limit, cx);
+                });
+                state.max_rows = limit;
+            });
+        }
+        let input = &composer.read(cx).input;
+        let focused = input.focus_handle(cx).is_focused(window);
+        let mut editor = Textarea::new(input)
             .aria_label(label)
             .w_full()
             .appearance(false)
@@ -344,7 +467,18 @@ impl ImagerView {
             .text_size(cx.theme().font_size)
             .line_height(px(line_height(cx)))
             .min_h(px((84. - CHROME - att_bar_height).max(24.)))
-            .max_h(px((input_max_height(height) - att_bar_height).max(40.)));
+            .max_h(px(editor_height));
+        let view = cx.entity().downgrade();
+        editor = match scope {
+            ComposerScope::Chat => editor.on_paste(move |item, _, cx| {
+                view.update(cx, |view, cx| view.paste_clipboard_item_for_chat(item, cx))
+                    .unwrap_or(false)
+            }),
+            ComposerScope::Image => editor.on_paste(move |item, _, cx| {
+                view.update(cx, |view, cx| view.paste_clipboard_item_for_topic(item, cx))
+                    .unwrap_or(false)
+            }),
+        };
         let chat_streaming_id = (scope == ComposerScope::Chat)
             .then_some(self.core.current_conversation)
             .flatten()
@@ -409,97 +543,33 @@ impl ImagerView {
             });
 
         if scope == ComposerScope::Chat {
-            inner = inner
-                .on_drop(cx.listener(|view, paths: &ExternalPaths, _, cx| {
-                    for path in paths.paths() {
-                        view.core.add_chat_attachment_file(path);
-                    }
-                    cx.notify();
-                }))
-                .on_key_down(cx.listener(|view, e: &KeyDownEvent, _, cx| {
-                    if e.keystroke.key == "v"
-                        && (e.keystroke.modifiers.platform || e.keystroke.modifiers.control)
-                        && view.paste_clipboard_image_for_chat(cx)
-                    {
-                        cx.stop_propagation();
-                    }
-                }));
+            inner = inner.on_drop(cx.listener(|view, paths: &ExternalPaths, _, cx| {
+                for path in paths.paths() {
+                    view.core.add_chat_attachment_file(path);
+                }
+                cx.notify();
+            }));
             if !chat_attachments.is_empty() {
-                let chips = div()
-                    .id("chat-draft-attachments")
-                    .debug_selector(|| "chat-draft-attachments".into())
-                    .w_full()
-                    .h(px(36.))
-                    .px(px(10.))
-                    .pt(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .overflow_x_scroll()
-                    .children(chat_attachments.iter().enumerate().map(|(idx, att)| {
-                        let tag = match att.kind {
-                            AttachmentKind::Image => "图",
-                            AttachmentKind::Pdf => "PDF",
-                            AttachmentKind::Text => "文",
-                        };
-                        div()
-                            .id(("chat-draft-att", idx))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .px(px(8.))
-                            .h(px(26.))
-                            .rounded(px(6.))
-                            .bg(color(PANEL_BG))
-                            .border_1()
-                            .border_color(color(BORDER))
-                            .text_size(px(12.))
-                            .child(div().text_color(color(ACCENT_HOVER)).child(tag))
-                            .child(div().max_w(px(140.)).truncate().child(att.filename.clone()))
-                            .child(
-                                Button::new(("chat-remove-att", idx))
-                                    .debug_selector(move || format!("chat-remove-attachment-{idx}"))
-                                    .ghost()
-                                    .size(px(18.))
-                                    .px_0()
-                                    .accessibility_label("移除附件")
-                                    .child("×")
-                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                        v.core.remove_chat_attachment(idx);
-                                        cx.notify();
-                                    })),
-                            )
-                    }));
-                inner = inner.child(chips);
+                inner = inner.child(attachment_chips(chat_attachments, false, cx));
             }
         } else {
             // Image composer: support drag-drop, Cmd+V clipboard image paste & reference chip bar
-            inner = inner
-                .on_drop(cx.listener(|view, paths: &ExternalPaths, _, cx| {
-                    let mut any = false;
-                    for path in paths.paths() {
-                        any |= view.core.add_topic_reference_file(path);
-                    }
-                    if any && view.core.image_mode == ImageMode::Generate {
-                        view.core.set_image_mode(ImageMode::Edit);
-                    }
-                    cx.notify();
-                }))
-                .on_key_down(cx.listener(|view, e: &KeyDownEvent, _, cx| {
-                    if e.keystroke.key == "v"
-                        && (e.keystroke.modifiers.platform || e.keystroke.modifiers.control)
-                        && view.paste_clipboard_image_for_topic(cx)
-                    {
-                        cx.stop_propagation();
-                    }
-                }));
+            inner = inner.on_drop(cx.listener(|view, paths: &ExternalPaths, _, cx| {
+                let mut any = false;
+                for path in paths.paths() {
+                    any |= view.core.add_topic_reference_file(path);
+                }
+                if any && view.core.image_mode == ImageMode::Generate {
+                    view.core.set_image_mode(ImageMode::Edit);
+                }
+                cx.notify();
+            }));
             if !topic_refs.is_empty() || topic_mask.is_some() {
                 let mut chips = div()
                     .id("image-draft-references")
                     .debug_selector(|| "image-draft-references".into())
                     .w_full()
-                    .h(px(36.))
+                    .h(px(CHIP_BAR_HEIGHT))
                     .px(px(10.))
                     .pt(px(6.))
                     .flex()
@@ -516,9 +586,9 @@ impl ImagerView {
                             .px(px(8.))
                             .h(px(26.))
                             .rounded(px(6.))
-                            .bg(color(PANEL_BG))
+                            .bg(surface(PANEL_BG, cx))
                             .border_1()
-                            .border_color(color(BORDER))
+                            .border_color(surface(BORDER, cx))
                             .text_size(px(12.))
                             .children(match self.image_state.images.get(&r.local_path) {
                                 Some(ImageResource::Ready(data)) => {
@@ -526,7 +596,7 @@ impl ImagerView {
                                 }
                                 _ => None,
                             })
-                            .child(div().text_color(color(ACCENT_HOVER)).child("参考图"))
+                            .child(div().text_color(surface(ACCENT_HOVER, cx)).child("参考图"))
                             .child(div().max_w(px(130.)).truncate().child(r.filename.clone()))
                             .child(
                                 Button::new(("image-remove-ref", idx))
@@ -553,7 +623,7 @@ impl ImagerView {
                             .px(px(8.))
                             .h(px(26.))
                             .rounded(px(6.))
-                            .bg(color(WARN_BG))
+                            .bg(surface(WARN_BG, cx))
                             .border_1()
                             .border_color(color(WARN))
                             .text_size(px(12.))

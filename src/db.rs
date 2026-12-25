@@ -196,6 +196,20 @@ pub struct NewAttachment {
     pub height: Option<u32>,
 }
 
+impl From<&ChatAttachment> for NewAttachment {
+    fn from(a: &ChatAttachment) -> Self {
+        Self {
+            kind: a.kind,
+            filename: a.filename.clone(),
+            mime_type: a.mime_type.clone(),
+            local_path: a.local_path.clone(),
+            size_bytes: a.size_bytes,
+            width: a.width,
+            height: a.height,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemePreference {
     #[default]
@@ -2282,6 +2296,33 @@ impl Db {
         )
     }
 
+    fn insert_chat_attachments(
+        tx: &rusqlite::Transaction<'_>,
+        msg_id: i64,
+        attachments: &[NewAttachment],
+        ts: &str,
+    ) -> DbResult<()> {
+        for att in attachments {
+            tx.execute(
+                "INSERT INTO chat_attachments (message_id, kind, filename, mime_type, local_path, size_bytes, width, height, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                (
+                    msg_id,
+                    att.kind.as_str(),
+                    &att.filename,
+                    &att.mime_type,
+                    &att.local_path,
+                    att.size_bytes as i64,
+                    att.width,
+                    att.height,
+                    ts,
+                ),
+            )
+            .map_err(e)?;
+        }
+        Ok(())
+    }
+
     /// 记录用户消息与附件及请求体（原子事务）。
     pub fn add_chat_user_with_attachments(
         &self,
@@ -2311,24 +2352,7 @@ impl Db {
         .map_err(e)?;
         let msg_id = tx.last_insert_rowid();
 
-        for att in attachments {
-            tx.execute(
-                "INSERT INTO chat_attachments (message_id, kind, filename, mime_type, local_path, size_bytes, width, height, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                (
-                    msg_id,
-                    att.kind.as_str(),
-                    &att.filename,
-                    &att.mime_type,
-                    &att.local_path,
-                    att.size_bytes as i64,
-                    att.width,
-                    att.height,
-                    &ts,
-                ),
-            )
-            .map_err(e)?;
-        }
+        Self::insert_chat_attachments(&tx, msg_id, attachments, &ts)?;
 
         tx.execute(
             "UPDATE conversations SET updated_at = ?1 WHERE id = ?2",
@@ -2470,15 +2494,24 @@ impl Db {
         target: &ChatMessage,
         provider_id: i64,
         model: &str,
-        request: &str,
+        edited_attachments: Option<&[NewAttachment]>,
         reply: &crate::api::ChatOutcome,
     ) -> DbResult<()> {
         let cid = target.conversation_id;
+        let request = target.request_json.as_deref().ok_or("缺少重试请求")?;
         let tx = self.conn.unchecked_transaction().map_err(e)?;
         if self.list_chat_messages(cid)? != original {
             return Err("对话已变化，本次重试未覆盖历史".into());
         }
         self.write_chat_edit(cid, target.id, &target.content, provider_id, model, request)?;
+        if let Some(attachments) = edited_attachments {
+            tx.execute(
+                "DELETE FROM chat_attachments WHERE message_id = ?1",
+                [target.id],
+            )
+            .map_err(e)?;
+            Self::insert_chat_attachments(&tx, target.id, attachments, &now())?;
+        }
         self.set_conversation_model(cid, provider_id, model)?;
         let id = self.add_chat_pending(cid)?;
         self.finish_chat_ex(
@@ -2665,7 +2698,7 @@ impl Db {
         Ok(messages)
     }
 
-    /// 全局搜索生图话题与聊天对话（标题与消息正文），逃逸通配符防止注入。
+    /// 搜索标题、消息正文及生图说明，通配符按原文匹配。
     pub fn search(&self, query: &str, limit: usize) -> DbResult<Vec<SearchHit>> {
         let q = query.trim();
         if q.is_empty() {
@@ -2683,12 +2716,16 @@ impl Db {
             .conn
             .prepare(
                 "SELECT t.id, t.title, t.updated_at,
-                        (SELECT m.content FROM messages m
-                         WHERE m.topic_id = t.id AND m.content LIKE ?1 ESCAPE '\\'
+                        (SELECT CASE WHEN m.content LIKE ?1 ESCAPE '\\'
+                                     THEN m.content ELSE m.assistant_text END
+                         FROM messages m
+                         WHERE m.topic_id = t.id AND (m.content LIKE ?1 ESCAPE '\\'
+                             OR m.assistant_text LIKE ?1 ESCAPE '\\')
                          ORDER BY m.id DESC LIMIT 1) AS matched_msg
                  FROM topics t
                  WHERE t.title LIKE ?1 ESCAPE '\\'
-                    OR EXISTS (SELECT 1 FROM messages m WHERE m.topic_id = t.id AND m.content LIKE ?1 ESCAPE '\\')
+                    OR EXISTS (SELECT 1 FROM messages m WHERE m.topic_id = t.id
+                               AND (m.content LIKE ?1 ESCAPE '\\' OR m.assistant_text LIKE ?1 ESCAPE '\\'))
                  ORDER BY t.updated_at DESC, t.id DESC
                  LIMIT ?2",
             )
@@ -2699,7 +2736,7 @@ impl Db {
                 let title: String = r.get(1)?;
                 let updated_at: String = r.get(2)?;
                 let matched_msg: Option<String> = r.get(3)?;
-                let snippet = make_snippet(matched_msg.as_deref().unwrap_or(&title));
+                let snippet = make_snippet(matched_msg.as_deref().unwrap_or(&title), q);
                 Ok(SearchHit {
                     kind: SearchKind::Topic,
                     id,
@@ -2735,7 +2772,7 @@ impl Db {
                 let title: String = r.get(2)?;
                 let updated_at: String = r.get(3)?;
                 let matched_msg: Option<String> = r.get(4)?;
-                let snippet = make_snippet(matched_msg.as_deref().unwrap_or(&title));
+                let snippet = make_snippet(matched_msg.as_deref().unwrap_or(&title), q);
                 Ok(SearchHit {
                     kind: SearchKind::Conversation,
                     id,
@@ -2756,10 +2793,24 @@ impl Db {
     }
 }
 
-fn make_snippet(text: &str) -> String {
+fn make_snippet(text: &str, query: &str) -> String {
+    const LIMIT: usize = 80;
     let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out: String = single.chars().take(80).collect();
-    if single.chars().nth(80).is_some() {
+    let needle = query.split_whitespace().collect::<Vec<_>>().join(" ");
+    // SQLite LIKE 的默认大小写折叠仅限 ASCII；按字符取上下文，不截断 UTF-8。
+    let pos = single
+        .to_ascii_lowercase()
+        .find(&needle.to_ascii_lowercase())
+        .unwrap_or(0);
+    let context = LIMIT.saturating_sub(needle.chars().count()).min(8);
+    let skip = single[..pos].chars().count().saturating_sub(context);
+    let mut chars = single.chars().skip(skip);
+    let mut out = String::new();
+    if skip > 0 {
+        out.push('…');
+    }
+    out.extend(chars.by_ref().take(LIMIT));
+    if chars.next().is_some() {
         out.push('…');
     }
     out

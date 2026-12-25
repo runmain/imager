@@ -11,8 +11,10 @@ use gpui_component::{
     text::{TextView, TextViewStyle},
 };
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::io::Read;
+use std::net::IpAddr;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -348,91 +350,209 @@ const BODY_LEADING: f32 = 1.6;
 const HEADING_LEADING: f32 = 1.4;
 const HEADING_SCALE: [f32; 6] = [1.65, 1.48, 1.33, 1.2, 1.1, 1.];
 
+pub(super) enum InlineImage {
+    Loading,
+    Ready(String, Arc<RenderImage>),
+    Failed,
+}
+
 #[derive(Default)]
 pub struct InlineImageCache {
-    pub entries: HashMap<String, (Option<String>, image_page::ImageResource)>,
+    entries: HashMap<String, (bool, InlineImage)>,
+    running: HashSet<String>,
 }
 
 impl InlineImageCache {
-    pub fn clear(
+    pub(super) fn contains_image(&self, image: &Arc<RenderImage>) -> bool {
+        self.entries.values().any(
+            |(_, res)| matches!(res, InlineImage::Ready(_, cached) if Arc::ptr_eq(cached, image)),
+        )
+    }
+
+    // 渲染只登记本帧需要的资源。切会话或移除消息后，旧请求仍占用并发槽，直到任务结束。
+    pub(super) fn resolve(&mut self, source: &str) -> &InlineImage {
+        if !self.entries.contains_key(source) {
+            self.entries
+                .insert(source.to_owned(), (false, InlineImage::Loading));
+        }
+        let (seen, res) = self.entries.get_mut(source).unwrap();
+        *seen = true;
+        res
+    }
+
+    pub(super) fn release_unused(
         &mut self,
         preview: Option<&Arc<RenderImage>>,
         window: &mut Window,
         cx: &mut gpui::App,
     ) {
-        for (_, (_, res)) in self.entries.drain() {
-            if let image_page::ImageResource::Ready(image) = res
-                && !preview.is_some_and(|cur| Arc::ptr_eq(cur, &image))
-            {
-                cx.drop_image(image, Some(window));
+        self.entries.retain(|_, (seen, res)| {
+            if std::mem::take(seen) {
+                return true;
             }
-        }
+            if let InlineImage::Ready(_, img) = res
+                && !preview.is_some_and(|cur| Arc::ptr_eq(cur, img))
+            {
+                cx.drop_image(img.clone(), Some(window));
+            }
+            false
+        });
     }
 
-    pub fn resolve(&mut self, url: &str, cache_dir: &Path) -> Option<(String, Arc<RenderImage>)> {
-        if let Some((path, res)) = self.entries.get(url) {
-            return match (path, res) {
-                (Some(p), image_page::ImageResource::Ready(img)) => Some((p.clone(), img.clone())),
-                _ => None,
-            };
-        }
-        let local_path: Option<PathBuf> = if url.trim_start().starts_with("data:image/") {
-            storage::decode_base64(url).ok().and_then(|bytes| {
-                let fmt = storage::detect_format(&bytes)?;
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                url.hash(&mut h);
-                let name = format!("md_inline_{:016x}.{}", h.finish(), fmt.ext());
-                let path = cache_dir.join(name);
-                if !path.exists() {
-                    let _ = std::fs::create_dir_all(cache_dir);
-                    let _ = std::fs::write(&path, &bytes);
-                }
-                Some(path)
-            })
-        } else {
-            let p = Path::new(url);
-            p.is_file().then(|| p.to_path_buf())
-        };
-        if let Some(path) = local_path {
-            let path_str = path.display().to_string();
-            match image_page::decode_image(&path_str, true) {
-                Ok((render, _)) => {
-                    self.entries.insert(
-                        url.to_owned(),
-                        (
-                            Some(path_str.clone()),
-                            image_page::ImageResource::Ready(render.clone()),
-                        ),
-                    );
-                    return Some((path_str, render));
-                }
-                Err(err) => {
-                    self.entries.insert(
-                        url.to_owned(),
-                        (None, image_page::ImageResource::Failed(err)),
-                    );
-                }
+    pub(super) fn start_pending(
+        &mut self,
+        conversation: Option<i64>,
+        dir: PathBuf,
+        cx: &mut Context<ImagerView>,
+    ) {
+        for (source, (_, res)) in &self.entries {
+            if self.running.len() >= 2 {
+                break;
             }
+            if !matches!(res, InlineImage::Loading) || !self.running.insert(source.clone()) {
+                continue;
+            }
+            let source = source.clone();
+            let key = source.clone();
+            let dir = dir.clone();
+            let job = cx
+                .background_executor()
+                .spawn(async move { load_inline(&source, &dir) });
+            cx.spawn(async move |view, cx| {
+                let result = job.await;
+                let _ = view.update(cx, |view, cx| {
+                    let state = &mut view.chat_state;
+                    let cache = &mut state.inline_images;
+                    cache.running.remove(&key);
+                    if view.core.current_conversation == conversation
+                        && state.last_conversation == conversation
+                        && let Some((_, res @ InlineImage::Loading)) = cache.entries.get_mut(&key)
+                    {
+                        *res = match result {
+                            Some((path, image)) => InlineImage::Ready(path, image),
+                            None => InlineImage::Failed,
+                        };
+                        let scroll = &state.message_scroll;
+                        if scroll.offset().y + scroll.max_offset().y <= px(1.) {
+                            scroll.scroll_to_bottom();
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
         }
-        None
     }
+}
+
+fn load_inline(source: &str, dir: &Path) -> Option<(String, Arc<RenderImage>)> {
+    let from_file = |path: &str| {
+        let (img, _) = image_page::decode_image(path, true).ok()?;
+        Some((path.to_owned(), img))
+    };
+    let data = source.trim_start().starts_with("data:image/");
+    if !data && !source.starts_with("https://") && !source.starts_with("http://") {
+        return from_file(source);
+    }
+    let mut h = std::hash::DefaultHasher::new();
+    source.hash(&mut h);
+    let name = format!("md_inline_{:016x}", h.finish());
+    for ext in ["png", "jpg", "webp", "gif"] {
+        let path = dir.join(&name).with_extension(ext);
+        if path.is_file()
+            && let Some(hit) = from_file(path.to_str()?)
+        {
+            return Some(hit);
+        }
+    }
+    let bytes = if data {
+        storage::decode_base64(source).ok()?
+    } else {
+        download_inline(source)?
+    };
+    if bytes.len() > storage::MAX_IMAGE_BYTES {
+        return None;
+    }
+    let format = storage::detect_format(&bytes)?;
+    let image = image::load_from_memory(&bytes).ok()?;
+    let path = storage::save_image(dir, &bytes, format, &name).ok()?;
+    Some((
+        path.display().to_string(),
+        image_page::render_image(image, true).0,
+    ))
+}
+
+// 回复中的 URL 由模型提供。只连接已检查的公网地址，不跟随重定向或复用供应商客户端。
+fn public_address(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_documentation()
+                && !matches!(
+                    (a, b, c),
+                    (0 | 224.., _, _)
+                        | (100, 64..=127, _)
+                        | (192, 0, 0)
+                        | (192, 88, 99)
+                        | (198, 18..=19, _)
+                )
+        }
+        IpAddr::V6(v6) => {
+            let [a, b, ..] = v6.segments();
+            matches!(a, 0x2000..=0x3fff)
+                && !matches!((a, b), (0x2001, 0..=0x1ff | 0xdb8) | (0x2002, _))
+        }
+    }
+}
+
+fn download_inline(source: &str) -> Option<Vec<u8>> {
+    let url = reqwest::Url::parse(source).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let addresses = url.socket_addrs(|| None).ok()?;
+    if addresses.is_empty() || addresses.iter().any(|addr| !public_address(addr.ip())) {
+        return None;
+    }
+    let response = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(url.host_str()?, &addresses)
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .ok()?
+        .get(url)
+        .send()
+        .ok()?;
+    let limit = storage::MAX_IMAGE_BYTES as u64;
+    if !response.status().is_success() || response.content_length().is_some_and(|n| n > limit) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    response.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 pub(super) fn render_blocks_with_images(
     blocks: &[Block],
     images: &mut InlineImageCache,
-    cache_dir: &Path,
     window: &Window,
     cx: &Context<ImagerView>,
 ) -> Div {
-    block_stack(blocks, TEXT, false, Some((images, cache_dir)), window, cx)
+    block_stack(blocks, TEXT, false, images, window, cx)
 }
 
 fn block_stack(
     blocks: &[Block],
     foreground: u32,
     compact: bool,
-    mut img_ctx: Option<(&mut InlineImageCache, &Path)>,
+    images: &mut InlineImageCache,
     window: &Window,
     cx: &Context<ImagerView>,
 ) -> Div {
@@ -466,49 +586,36 @@ fn block_stack(
                         .line_height(relative(HEADING_LEADING))
                 }
                 Block::Code { lang, text } => code_card(lang, text, window, cx),
-                Block::List { start, items } => list(
-                    *start,
-                    items,
-                    foreground,
-                    img_ctx.as_mut().map(|(c, d)| (&mut **c, *d)),
-                    window,
-                    cx,
-                ),
+                Block::List { start, items } => list(*start, items, foreground, images, window, cx),
                 Block::Quote(children) => div()
                     .debug_selector(|| "md-quote".into())
                     .border_l_2()
                     .border_color(color(ACCENT))
                     .pl(body)
-                    .child(block_stack(
-                        children,
-                        MUTED,
-                        false,
-                        img_ctx.as_mut().map(|(c, d)| (&mut **c, *d)),
-                        window,
-                        cx,
-                    )),
+                    .child(block_stack(children, MUTED, false, images, window, cx)),
                 Block::Rule => div()
                     .debug_selector(|| "md-rule".into())
                     .w_full()
                     .h(px(1.))
-                    .bg(color(BORDER)),
+                    .bg(surface(BORDER, cx)),
                 Block::Table { head, rows } => table(head, rows, window, cx),
-                Block::Image { alt, url } => {
-                    if let Some((cache, dir)) = img_ctx.as_mut()
-                        && let Some((path, render_img)) = cache.resolve(url, dir)
-                    {
+                Block::Image { alt, url } => match images.resolve(url) {
+                    InlineImage::Loading => div()
+                        .debug_selector(|| "md-image-loading".into())
+                        .text_color(surface(MUTED, cx))
+                        .child("正在加载图片…"),
+                    InlineImage::Ready(path, render_img) => {
                         let sz = render_img.size(0).to_pixels(1.);
                         let max_side = f32::from(sz.width.max(sz.height)).max(1.0);
                         let scale = (360.0_f32 / max_side).min(1.0);
                         let shown = sz.map(|side| (side * scale).max(px(24.)));
                         let open_path = path.clone();
                         div().child(
-                            img(render_img)
+                            div()
                                 .id(("md-image", i))
                                 .debug_selector(|| "md-image".into())
                                 .w(shown.width)
                                 .h(shown.height)
-                                .rounded(px(CONTROL_RADIUS))
                                 .cursor_pointer()
                                 .role(gpui::Role::Button)
                                 .aria_label(if alt.is_empty() {
@@ -518,9 +625,27 @@ fn block_stack(
                                 })
                                 .on_click(cx.listener(move |v, _, w, cx| {
                                     v.set_viewer(Some(open_path.clone()), Some(w), cx);
-                                })),
+                                }))
+                                .child(
+                                    img(render_img.clone())
+                                        .w(shown.width)
+                                        .h(shown.height)
+                                        .rounded(px(CONTROL_RADIUS)),
+                                ),
                         )
-                    } else {
+                    }
+                    InlineImage::Failed
+                        if !url.starts_with("http://") && !url.starts_with("https://") =>
+                    {
+                        div()
+                            .text_color(surface(MUTED, cx))
+                            .child(if alt.is_empty() {
+                                "图片加载失败".to_owned()
+                            } else {
+                                format!("图片：{alt}")
+                            })
+                    }
+                    InlineImage::Failed => {
                         let open_url = url.clone();
                         let label = if alt.is_empty() {
                             format!("图片：{url}")
@@ -531,19 +656,15 @@ fn block_stack(
                             div()
                                 .id(("md-image-link", i))
                                 .debug_selector(|| "md-image-link".into())
-                                .text_color(color(ACCENT_HOVER))
+                                .text_color(surface(ACCENT_HOVER, cx))
                                 .cursor_pointer()
                                 .child(label)
                                 .on_click(move |_, _, cx| {
-                                    if open_url.starts_with("http://")
-                                        || open_url.starts_with("https://")
-                                    {
-                                        cx.open_url(&open_url);
-                                    }
+                                    cx.open_url(&open_url);
                                 }),
                         )
                     }
-                }
+                },
             };
             div()
                 .id(("md-block", i))
@@ -601,7 +722,7 @@ impl Paragraph {
             runs.push(TextRun {
                 len: text.len() - start,
                 font: face,
-                color: color(if linked { ACCENT_HOVER } else { foreground }),
+                color: surface(if linked { ACCENT_HOVER } else { foreground }, cx),
                 underline: linked.then(|| UnderlineStyle {
                     thickness: px(1.),
                     ..Default::default()
@@ -629,8 +750,8 @@ impl Paragraph {
             p = p.child(
                 canvas(
                     |_, _, _| (),
-                    move |_, _, window, _| {
-                        paint_code_pills(&layout, &self.code, window);
+                    move |_, _, window, cx| {
+                        paint_code_pills(&layout, &self.code, window, surface(INLINE_CODE_BG, cx));
                     },
                 )
                 .absolute()
@@ -649,7 +770,12 @@ impl Paragraph {
 }
 
 // 以 GPUI 的实际折行边界逐行裁剪，避免把跨行代码涂成覆盖整段的矩形。
-fn paint_code_pills(layout: &TextLayout, mut spans: &[Range<usize>], window: &mut Window) {
+fn paint_code_pills(
+    layout: &TextLayout,
+    mut spans: &[Range<usize>],
+    window: &mut Window,
+    background: gpui::Hsla,
+) {
     let origin = layout.bounds().origin;
     let height = layout.line_height();
     let inset = height * 0.09;
@@ -675,7 +801,7 @@ fn paint_code_pills(layout: &TextLayout, mut spans: &[Range<usize>], window: &mu
                     size(right - left - inset * 2., height - inset * 2.),
                 );
                 if bounds.size.width > px(0.) {
-                    window.paint_quad(fill(bounds, color(0xe9edf2)).corner_radii(px(4.)));
+                    window.paint_quad(fill(bounds, background).corner_radii(px(4.)));
                 }
                 if span.end > base + end {
                     break;
@@ -693,7 +819,7 @@ fn list(
     start: Option<u64>,
     items: &[Item],
     foreground: u32,
-    mut img_ctx: Option<(&mut InlineImageCache, &Path)>,
+    images: &mut InlineImageCache,
     window: &Window,
     cx: &Context<ImagerView>,
 ) -> Div {
@@ -703,7 +829,7 @@ fn list(
         .w_full()
         .min_w_0()
         .children(items.iter().enumerate().map(|(i, item)| {
-            let mut marker = div().flex_none().text_color(color(MUTED));
+            let mut marker = div().flex_none().text_color(surface(MUTED, cx));
             if let Some(Block::Heading(level, _)) = item.blocks.first() {
                 marker = marker
                     .text_size(body * HEADING_SCALE[usize::from(*level - 1)])
@@ -712,7 +838,7 @@ fn list(
             marker = match (item.task, start) {
                 (Some(true), _) => marker
                     .debug_selector(|| "md-task-done".into())
-                    .text_color(color(ACCENT_HOVER))
+                    .text_color(surface(ACCENT_HOVER, cx))
                     .child("☑"),
                 (Some(false), _) => marker.debug_selector(|| "md-task-open".into()).child("☐"),
                 (_, Some(n)) => marker.child(format!("{}.", n.saturating_add(i as u64))),
@@ -729,7 +855,7 @@ fn list(
                     &item.blocks,
                     foreground,
                     true,
-                    img_ctx.as_mut().map(|(c, d)| (&mut **c, *d)),
+                    images,
                     window,
                     cx,
                 )))
@@ -786,16 +912,16 @@ fn table(
         .max_w(max_width)
         .rounded(px(CONTROL_RADIUS))
         .border_1()
-        .border_color(color(BORDER))
+        .border_color(surface(BORDER, cx))
         .overflow_hidden()
-        .bg(color(CHAT_BG))
+        .bg(surface(CHAT_BG, cx))
         .children(cells.into_iter().enumerate().map(|(i, row)| {
             div()
                 .id(("md-row", i))
                 .flex()
                 .w_full()
-                .when(i == 0, |d| d.bg(color(BORDER_LIGHT)))
-                .when(i != 0, |d| d.border_t_1().border_color(color(BORDER)))
+                .when(i == 0, |d| d.bg(surface(BORDER_LIGHT, cx)))
+                .when(i != 0, |d| d.border_t_1().border_color(surface(BORDER, cx)))
                 .children(row.into_iter().enumerate().map(|(j, p)| {
                     div()
                         .id(("md-cell", j))
@@ -805,7 +931,7 @@ fn table(
                         .max_w(column(widths[j]))
                         .px(padding)
                         .py(body * 0.4)
-                        .when(j != 0, |d| d.border_l_1().border_color(color(BORDER)))
+                        .when(j != 0, |d| d.border_l_1().border_color(surface(BORDER, cx)))
                         .child(p.render())
                 }))
         }));
@@ -885,14 +1011,14 @@ fn code_card(lang: &str, text: &str, window: &Window, cx: &Context<ImagerView>) 
                 .px(px(12.))
                 .py(px(2.))
                 .text_size(px(12.))
-                .bg(color(BORDER_LIGHT))
+                .bg(surface(BORDER_LIGHT, cx))
                 .gap(px(8.))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_color(color(MUTED))
+                        .text_color(surface(MUTED, cx))
                         .child(if lang.is_empty() {
                             "纯文本".into()
                         } else {
@@ -935,6 +1061,60 @@ mod tests {
     use gpui_component::ActiveTheme;
 
     const DOCUMENT: &str = "# 标题\n\n普通 **粗体** *斜体* ~~删除~~ `inline` [链接](https://example.org/)\n换行\n\n3. 从三开始\n   - 嵌套\n\n- [x] 已完成\n- [ ] 待办\n\n> 引用\n\n---\n\n| 名称 | 列 |\n|---|---|\n| 值 | **较长内容** |\n\n~~~rust title\nfn main() {}\n~~~";
+
+    #[test]
+    fn m5_inline_only_public_targets_and_valid_image_bytes() {
+        for ip in [
+            "127.0.0.1",
+            "::ffff:127.0.0.1",
+            "::1",
+            "169.254.169.254",
+            "10.1.2.3",
+            "100.64.1.1",
+            "fc00::1",
+            "fe80::1",
+        ] {
+            assert!(!public_address(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(public_address("151.101.0.223".parse().unwrap()));
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_inline("data:image/png;base64,iVBORw0KGgo=", dir.path()).is_none());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(3, 4)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let data = format!(
+            "data:image/png;base64,{}",
+            storage::encode_base64(png.get_ref())
+        );
+        let (path, _) = load_inline(&data, dir.path()).unwrap();
+        assert_eq!(load_inline(&data, dir.path()).unwrap().0, path);
+        assert_eq!(load_inline(&path, dir.path()).unwrap().0, path);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[gpui::test]
+    fn m5_desktop_dark_markdown_runs_follow_the_active_theme(cx: &mut TestAppContext) {
+        let (_dir, view, mut cx) = fixture(cx);
+        let blocks = parse("建议补货 **24 件**，按 `12 件/箱` 下单。");
+        let Block::Para(inlines) = &blocks[0] else {
+            panic!("expected a paragraph")
+        };
+        for (mode, expected) in [
+            (gpui_component::ThemeMode::Dark, DARK_TEXT),
+            (gpui_component::ThemeMode::Light, TEXT),
+        ] {
+            view.update(&mut cx, |_, cx| {
+                apply_theme_with_mode(cx, None, 14, mode);
+                let paragraph = Paragraph::new(inlines, false, TEXT, cx);
+                assert!(paragraph.runs.len() >= 3);
+                for run in paragraph.runs {
+                    assert_eq!(run.color, color(expected));
+                }
+            });
+        }
+    }
 
     #[test]
     fn parses_structural_blocks_and_inline_styles() {

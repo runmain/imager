@@ -1289,7 +1289,7 @@ fn provider_detail(v: &ImagerView, cx: &mut Context<ImagerView>) -> Div {
         .child(models)
 }
 
-fn close_dialog(v: &mut ImagerView, w: &mut Window, cx: &mut Context<ImagerView>) {
+pub(super) fn close_dialog(v: &mut ImagerView, w: &mut Window, cx: &mut Context<ImagerView>) {
     v.core.close_models_dialog();
     v.core.new_provider = None;
     let state = &mut v.settings_state;
@@ -1602,12 +1602,6 @@ pub fn render_modals(
         .role(gpui::Role::Dialog)
         .aria_label(title.clone())
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_key_down(cx.listener(|v, e: &gpui::KeyDownEvent, w, cx| {
-            if e.keystroke.key == "escape" {
-                close_dialog(v, w, cx);
-                cx.stop_propagation();
-            }
-        }))
         .child(heading(title).flex_none())
         .child(body)
         .focus_trap("settings-trap", &v.modal_focus);

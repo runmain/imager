@@ -37,6 +37,7 @@ impl ImagerView {
         self.core.confirm.is_some()
             || self.core.retry_prompt.is_some()
             || self.core.image_retry_prompt.is_some()
+            || self.core.image_send_prompt.is_some()
             || self.rename_input.is_some()
             || self.create_group.is_some()
             || self.move_group.is_some()
@@ -54,6 +55,7 @@ impl ImagerView {
         self.core.confirm = None;
         self.core.retry_prompt = None;
         self.core.image_retry_prompt = None;
+        self.core.cancel_image_send();
     }
 
     pub fn cancel_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -64,6 +66,7 @@ impl ImagerView {
         self.core.confirm = None;
         self.core.retry_prompt = None;
         self.core.image_retry_prompt = None;
+        self.core.cancel_image_send();
         if let Some(focus) = self.previous_focus.take() {
             focus.focus(window, cx);
         }
@@ -413,6 +416,24 @@ pub fn render(
                     })),
             );
         ("确认重试范围", body, actions(cancel, buttons))
+    } else if let Some((provider, model, rounds, refs)) = view.core.image_send_consent_details() {
+        let body = div()
+            .child(format!(
+                "当前请求将切换到供应商「{provider}」的模型「{model}」，并发送 {rounds} 轮历史提示词及 {refs} 张历史图片。仅确认本次请求，取消不会写入消息或发起请求。"
+            ))
+            .into_any_element();
+        let buttons = div().flex().gap(px(8.)).child(
+            Button::new("image-consent-confirm")
+                .debug_selector(|| "image-consent-confirm".into())
+                .label("允许本次发送")
+                .primary()
+                .on_click(cx.listener(|v, _, window, cx| {
+                    v.core.confirm_image_send();
+                    v.cancel_modal(window, cx);
+                    v.sync_composers(window, cx);
+                })),
+        );
+        ("确认跨供应商发送", body, actions(cancel, buttons))
     } else if let Some(m) = &view.search_modal {
         let query = m.input.read(cx).value().to_string();
         let mut results = div()
@@ -524,7 +545,7 @@ pub fn render(
         };
         (
             title,
-            name_input(&m.input, empty, "请填写分组名称"),
+            name_input(&m.input, empty, "请填写分组名称", cx),
             actions(cancel, save_button(empty, cx)),
         )
     } else if let Some(m) = &view.rename_input {
@@ -538,6 +559,7 @@ pub fn render(
                     RenameTarget::Title(_) => "请填写标题",
                     _ => "请填写分组名称",
                 },
+                cx,
             ),
             actions(cancel, save_button(empty, cx)),
         )
@@ -590,7 +612,7 @@ pub fn render(
             title,
             div()
                 .text_size(px(f32::from(view.core.settings.ui_font_size)))
-                .text_color(color(MUTED))
+                .text_color(surface(MUTED, cx))
                 .line_height(relative(1.4))
                 .child(detail)
                 .into_any_element(),
@@ -633,7 +655,7 @@ pub fn render(
                 .flex_none()
                 .text_size(px(f32::from(view.core.settings.ui_font_size) + 3.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(color(TEXT))
+                .text_color(surface(TEXT, cx))
                 .child(title),
         )
         .child(div().flex_1().min_h_0().child(body))
@@ -677,18 +699,20 @@ fn move_button(
         .px(px(10.))
         .rounded(px(CONTROL_RADIUS))
         .when(marker.is_some(), |b| {
-            b.bg(color(ACCENT_BG))
+            b.bg(surface(ACCENT_BG, cx))
                 .text_color(color(ACCENT))
                 .font_weight(gpui::FontWeight::MEDIUM)
         })
         .when(marker.is_none(), |b| {
-            b.ghost().text_color(color(TEXT)).debug_selector(move || {
-                if id.is_some() {
-                    "move-destination".into()
-                } else {
-                    "move-destination-root".into()
-                }
-            })
+            b.ghost()
+                .text_color(surface(TEXT, cx))
+                .debug_selector(move || {
+                    if id.is_some() {
+                        "move-destination".into()
+                    } else {
+                        "move-destination-root".into()
+                    }
+                })
         })
         .child(
             div()
@@ -730,7 +754,12 @@ fn move_button(
         }))
 }
 
-fn name_input(input: &Entity<InputState>, empty: bool, hint: &'static str) -> AnyElement {
+fn name_input(
+    input: &Entity<InputState>,
+    empty: bool,
+    hint: &'static str,
+    cx: &gpui::App,
+) -> AnyElement {
     div()
         .flex()
         .flex_col()
@@ -746,7 +775,7 @@ fn name_input(input: &Entity<InputState>, empty: bool, hint: &'static str) -> An
             d.child(
                 div()
                     .text_size(px(12.))
-                    .text_color(color(MUTED))
+                    .text_color(surface(MUTED, cx))
                     .child(hint),
             )
         })

@@ -1,5 +1,5 @@
 //! 助手和对话由 Core 选择；聊天页只保留当前消息流的排版与滚动状态。
-use super::{GroupScope, ImagerView, image_page, markdown, sidebar_groups, theme::*};
+use super::{GroupScope, ImagerView, markdown, sidebar_groups, theme::*};
 use crate::core::{AppCore, Page, SettingsTab, TalkTab};
 use crate::db::{Assistant, ChatAttachment, ChatMessage, Role, Status};
 use crate::storage::AttachmentKind;
@@ -15,8 +15,15 @@ use gpui_component::{
     scroll::ScrollableElement,
     spinner::Spinner,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct ChatEdit {
+    id: i64,
+    pub editor: Entity<TextareaState>,
+    pub(super) attachments: Vec<crate::db::NewAttachment>,
+}
 
 #[derive(Default)]
 pub struct ChatPageState {
@@ -26,8 +33,7 @@ pub struct ChatPageState {
     pub last_conversation: Option<i64>,
     pub thinking_open: HashSet<i64>,
     pub raw_open: HashSet<i64>,
-    pub editing_message: Option<(i64, Entity<TextareaState>)>,
-    pub attachment_images: HashMap<String, image_page::ImageResource>,
+    pub editing_message: Option<ChatEdit>,
     pub inline_images: markdown::InlineImageCache,
     last_message: Option<(i64, Status)>,
     following: bool,
@@ -35,34 +41,7 @@ pub struct ChatPageState {
 
 impl ChatPageState {
     pub(super) fn contains_image(&self, image: &Arc<RenderImage>) -> bool {
-        self.attachment_images.values().any(|r| {
-            matches!(r, image_page::ImageResource::Ready(cached) if Arc::ptr_eq(cached, image))
-        }) || self.inline_images.entries.values().any(|(_, r)| {
-            matches!(r, image_page::ImageResource::Ready(cached) if Arc::ptr_eq(cached, image))
-        })
-    }
-
-    fn resolve_attachment_image(&mut self, path: &str) -> Option<Arc<RenderImage>> {
-        if let Some(res) = self.attachment_images.get(path) {
-            return match res {
-                image_page::ImageResource::Ready(img) => Some(img.clone()),
-                _ => None,
-            };
-        }
-        match image_page::decode_image(path, true) {
-            Ok((render, _)) => {
-                self.attachment_images.insert(
-                    path.to_owned(),
-                    image_page::ImageResource::Ready(render.clone()),
-                );
-                Some(render)
-            }
-            Err(err) => {
-                self.attachment_images
-                    .insert(path.to_owned(), image_page::ImageResource::Failed(err));
-                None
-            }
-        }
+        self.inline_images.contains_image(image)
     }
 }
 
@@ -73,18 +52,9 @@ pub fn render(
 ) -> AnyElement {
     let preview_img = view.viewer.as_ref().and_then(|v| v.image.clone());
     if view.chat_state.last_conversation != view.core.current_conversation {
-        for (_, res) in view.chat_state.attachment_images.drain() {
-            if let image_page::ImageResource::Ready(image) = res
-                && !preview_img
-                    .as_ref()
-                    .is_some_and(|cur| Arc::ptr_eq(cur, &image))
-            {
-                cx.drop_image(image, Some(window));
-            }
-        }
         view.chat_state
             .inline_images
-            .clear(preview_img.as_ref(), window, cx);
+            .release_unused(preview_img.as_ref(), window, cx);
     }
     let core = &view.core;
     let assistant = core
@@ -96,6 +66,10 @@ pub fn render(
         TalkTab::Assistants => assistant_list(core, cx),
         TalkTab::Conversations => sidebar_groups::render(view, GroupScope::Chat, window, cx),
     };
+    let pane = messages(core, &mut view.chat_state, assistant, window, cx);
+    let cache = &mut view.chat_state.inline_images;
+    cache.release_unused(preview_img.as_ref(), window, cx);
+    cache.start_pending(core.current_conversation, core.db.attachments_dir(), cx);
     div()
         .flex()
         .flex_1()
@@ -125,7 +99,7 @@ pub fn render(
                 .min_h_0()
                 .h_full()
                 .child(header(core, name, cx))
-                .child(messages(core, &mut view.chat_state, assistant, window, cx))
+                .child(pane)
                 .child(view.render_chat_composer(window, cx)),
         )
         .into_any_element()
@@ -139,14 +113,14 @@ fn tabs(active: TalkTab, cx: &Context<ImagerView>) -> Div {
         .items_center()
         .px(px(12.))
         .child(
-            segmented_track().w_full().children(
+            segmented_track(cx).w_full().children(
                 [
                     (TalkTab::Assistants, "助手", "assistants"),
                     (TalkTab::Conversations, "话题", "conversations"),
                 ]
                 .into_iter()
                 .map(|(tab, label, id)| {
-                    segment(id, label, tab == active)
+                    segment(id, label, tab == active, cx)
                         .flex_1()
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.core.talk_tab = tab;
@@ -157,7 +131,7 @@ fn tabs(active: TalkTab, cx: &Context<ImagerView>) -> Div {
         )
 }
 
-fn avatar(name: &str) -> Div {
+fn avatar(name: &str, cx: &gpui::App) -> Div {
     let initial: String = name
         .trim()
         .chars()
@@ -172,8 +146,8 @@ fn avatar(name: &str) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .bg(color(ACCENT_BG))
-        .text_color(color(ACCENT_HOVER))
+        .bg(surface(ACCENT_BG, cx))
+        .text_color(surface(ACCENT_HOVER, cx))
         .font_weight(FontWeight::SEMIBOLD)
         .text_size(px(14.))
         .child(initial)
@@ -225,13 +199,14 @@ fn assistant_list(core: &AppCore, cx: &Context<ImagerView>) -> AnyElement {
                 .mb(px(4.))
                 .rounded(px(CARD_RADIUS))
                 .border_1()
-                .border_color(color(if selected { BORDER } else { PANEL_BG }))
+                .border_color(surface(if selected { BORDER } else { PANEL_BG }, cx))
                 .when(selected, |d| {
-                    d.bg(color(CHAT_BG)).text_color(color(ACCENT_HOVER))
+                    d.bg(surface(CHAT_BG, cx))
+                        .text_color(surface(ACCENT_HOVER, cx))
                 })
-                .hover(|d| d.bg(color(ACCENT_BG)))
+                .hover(|d| d.bg(surface(ACCENT_BG, cx)))
                 .focus_visible(|d| d.border_color(color(ACCENT)))
-                .child(avatar(&a.name))
+                .child(avatar(&a.name, cx))
                 .child(
                     div()
                         .flex_1()
@@ -247,7 +222,7 @@ fn assistant_list(core: &AppCore, cx: &Context<ImagerView>) -> AnyElement {
                                 .truncate()
                                 .mt(px(3.))
                                 .text_size(px(12.))
-                                .text_color(color(MUTED))
+                                .text_color(surface(MUTED, cx))
                                 .child(summary(a)),
                         ),
                 )
@@ -278,7 +253,7 @@ fn header(core: &AppCore, name: &str, cx: &Context<ImagerView>) -> Div {
         .px(px(20.))
         .h(px(TOOLBAR_HEIGHT))
         .border_b_1()
-        .border_color(color(BORDER_LIGHT))
+        .border_color(surface(BORDER_LIGHT, cx))
         .child(
             div()
                 .min_w_0()
@@ -390,7 +365,7 @@ fn model_picker(core: &AppCore, cx: &Context<ImagerView>) -> AnyElement {
                 .child(
                     gpui_component::Icon::new(IconName::ChevronDown)
                         .size(px(14.))
-                        .text_color(color(MUTED)),
+                        .text_color(surface(MUTED, cx)),
                 ),
         )
         .tooltip(tooltip)
@@ -514,7 +489,7 @@ fn messages(
                     .items_center()
                     .gap(px(9.))
                     .when_some(assistant, |d, a| {
-                        d.child(avatar(&a.name))
+                        d.child(avatar(&a.name, cx))
                             .child(
                                 div()
                                     .max_w_full()
@@ -527,14 +502,14 @@ fn messages(
                                     div()
                                         .max_w_full()
                                         .truncate()
-                                        .text_color(color(MUTED))
+                                        .text_color(surface(MUTED, cx))
                                         .child(summary(a)),
                                 )
                             })
                     })
                     .child(
                         div()
-                            .text_color(color(MUTED))
+                            .text_color(surface(MUTED, cx))
                             .child(if assistant.is_some() {
                                 "输入消息开始对话，Shift + Enter 换行"
                             } else {
@@ -579,9 +554,8 @@ fn messages(
                         .mb(px(16.));
                     if user {
                         previous_user = Some(message);
-                        let is_editing = editing.as_ref().filter(|(eid, _)| *eid == id);
-                        if let Some((_, editor)) = is_editing {
-                            let editor_save = editor.clone();
+                        if let Some(edit) = editing.as_ref().filter(|edit| edit.id == id) {
+                            let editor = &edit.editor;
                             row = row.items_end().child(
                                 div()
                                     .w(relative(0.75))
@@ -590,10 +564,17 @@ fn messages(
                                     .flex_col()
                                     .gap(px(8.))
                                     .p(px(12.))
-                                    .bg(color(CHAT_BG))
+                                    .bg(surface(CHAT_BG, cx))
                                     .border_1()
                                     .border_color(color(ACCENT))
                                     .rounded(px(CARD_RADIUS))
+                                    .when(!edit.attachments.is_empty(), |card| {
+                                        card.child(super::composer::attachment_chips(
+                                            &edit.attachments,
+                                            true,
+                                            cx,
+                                        ))
+                                    })
                                     .child(
                                         div().debug_selector(|| "chat-edit-input".into()).child(
                                             Textarea::new(editor)
@@ -607,6 +588,25 @@ fn messages(
                                             .flex()
                                             .justify_end()
                                             .gap(px(8.))
+                                            .child(
+                                                Button::new("chat-edit-add")
+                                                    .debug_selector(|| "chat-edit-add".into())
+                                                    .label("添加附件")
+                                                    .small()
+                                                    .ghost()
+                                                    .disabled(busy)
+                                                    .on_click(cx.listener(|v, _, _, cx| {
+                                                        if let Some(edit) =
+                                                            &v.chat_state.editing_message
+                                                        {
+                                                            v.pick_chat_files(
+                                                                Some(edit.editor.clone()),
+                                                                cx,
+                                                            );
+                                                        }
+                                                    })),
+                                            )
+                                            .child(div().flex_1())
                                             .child(
                                                 Button::new("chat-edit-cancel")
                                                     .debug_selector(|| "chat-edit-cancel".into())
@@ -626,17 +626,29 @@ fn messages(
                                                     .primary()
                                                     .disabled(busy)
                                                     .on_click(cx.listener(move |v, _, _, cx| {
-                                                        let text = editor_save
+                                                        let Some(edit) = v
+                                                            .chat_state
+                                                            .editing_message
+                                                            .as_ref()
+                                                            .filter(|e| e.id == id)
+                                                        else {
+                                                            return;
+                                                        };
+                                                        let text = edit
+                                                            .editor
                                                             .read(cx)
                                                             .value()
                                                             .to_string();
-                                                        if text.trim().is_empty() {
-                                                            v.core.report("内容不能为空");
-                                                            cx.notify();
-                                                            return;
+                                                        v.core.resend_chat_edit(
+                                                            id,
+                                                            text,
+                                                            edit.attachments.clone(),
+                                                        );
+                                                        if v.core.is_chatting()
+                                                            || v.core.retry_prompt.is_some()
+                                                        {
+                                                            v.chat_state.editing_message = None;
                                                         }
-                                                        v.chat_state.editing_message = None;
-                                                        v.core.edit_and_resend_chat(id, text);
                                                         cx.notify();
                                                     })),
                                             ),
@@ -709,7 +721,20 @@ fn messages(
                                                     .default_value(initial)
                                             });
                                             editor.focus_handle(cx).focus(window, cx);
-                                            v.chat_state.editing_message = Some((id, editor));
+                                            let Some(message) =
+                                                v.core.chat_messages.iter().find(|m| m.id == id)
+                                            else {
+                                                return;
+                                            };
+                                            v.chat_state.editing_message = Some(ChatEdit {
+                                                id,
+                                                editor,
+                                                attachments: message
+                                                    .attachments
+                                                    .iter()
+                                                    .map(crate::db::NewAttachment::from)
+                                                    .collect(),
+                                            });
                                             cx.notify();
                                         },
                                     )),
@@ -755,7 +780,7 @@ fn messages(
                         let last_user_request = parent.and_then(|u| u.request_json.as_deref());
                         let model = parent.and_then(|u| u.model_id.as_deref());
                         let label = message.model_id.as_deref().or(model).unwrap_or("助手");
-                        row = row.child(reply_header(label, &message.created_at));
+                        row = row.child(reply_header(label, &message.created_at, cx));
                         if !thinking.is_empty() {
                             let expanded = state.thinking_open.contains(&id);
                             let header_label = if message.status == Status::Pending {
@@ -767,9 +792,9 @@ fn messages(
                                 .w_full()
                                 .min_w_0()
                                 .rounded(px(CARD_RADIUS))
-                                .bg(color(CODE_BG))
+                                .bg(surface(CODE_BG, cx))
                                 .border_1()
-                                .border_color(color(BORDER_LIGHT))
+                                .border_color(surface(BORDER_LIGHT, cx))
                                 .child(
                                     Button::new(("thinking-toggle", id as u64))
                                         .debug_selector(|| "chat-thinking-toggle".into())
@@ -784,7 +809,7 @@ fn messages(
                                                 .gap(px(6.))
                                                 .w_full()
                                                 .text_size(px(12.))
-                                                .text_color(color(MUTED))
+                                                .text_color(surface(MUTED, cx))
                                                 .child(
                                                     Icon::new(if expanded {
                                                         IconName::ChevronDown
@@ -809,7 +834,7 @@ fn messages(
                                         .px(px(14.))
                                         .pb(px(10.))
                                         .text_size(px(12.))
-                                        .text_color(color(MUTED))
+                                        .text_color(surface(MUTED, cx))
                                         .line_height(relative(1.55))
                                         .whitespace_normal()
                                         .child(thinking.to_owned()),
@@ -819,7 +844,6 @@ fn messages(
                         }
                         if !body.is_empty() {
                             let blocks = state.markdown_cache.get(id, body);
-                            let cache_dir = core.db.attachments_dir();
                             row = row.child(
                                 div()
                                     .w_full()
@@ -833,13 +857,12 @@ fn messages(
                                     .child(markdown::render_blocks_with_images(
                                         &blocks,
                                         &mut state.inline_images,
-                                        &cache_dir,
                                         window,
                                         cx,
                                     )),
                             );
                         }
-                        row = row.children(status_line(message, body.is_empty()));
+                        row = row.children(status_line(message, body.is_empty(), cx));
                         let raw_is_open = state.raw_open.contains(&id);
                         if raw_is_open && let Some(req_json) = last_user_request {
                             let raw_copy = req_json.to_owned();
@@ -850,9 +873,9 @@ fn messages(
                                     .min_w_0()
                                     .p(px(10.))
                                     .rounded(px(CARD_RADIUS))
-                                    .bg(color(CODE_BG))
+                                    .bg(surface(CODE_BG, cx))
                                     .border_1()
-                                    .border_color(color(BORDER_LIGHT))
+                                    .border_color(surface(BORDER_LIGHT, cx))
                                     .child(
                                         div()
                                             .flex()
@@ -862,7 +885,7 @@ fn messages(
                                             .child(
                                                 div()
                                                     .text_size(px(12.))
-                                                    .text_color(color(MUTED))
+                                                    .text_color(surface(MUTED, cx))
                                                     .child("原始请求（已脱敏）"),
                                             )
                                             .child(
@@ -884,7 +907,7 @@ fn messages(
                                     .child(
                                         div()
                                             .text_size(px(12.))
-                                            .text_color(color(MUTED))
+                                            .text_color(surface(MUTED, cx))
                                             .whitespace_normal()
                                             .child(format_raw_json(req_json)),
                                     ),
@@ -957,7 +980,7 @@ fn messages(
                                 .debug_selector(|| "chat-raw-toggle".into())
                                 .selected(raw_is_open)
                                 .when(raw_is_open, |b| {
-                                    b.bg(color(ACCENT_BG)).text_color(color(ACCENT))
+                                    b.bg(surface(ACCENT_BG, cx)).text_color(color(ACCENT))
                                 })
                                 .on_click(cx.listener(
                                     move |v, _, _, cx| {
@@ -1000,7 +1023,7 @@ fn messages(
                                     .debug_selector(|| "chat-usage".into())
                                     .ml(px(6.))
                                     .text_size(px(11.))
-                                    .text_color(color(MUTED))
+                                    .text_color(surface(MUTED, cx))
                                     .child(format!("{} tokens", parts.join(" · "))),
                             );
                         }
@@ -1036,7 +1059,9 @@ fn render_user_attachments(
         .children(attachments.iter().map(|att| match att.kind {
             AttachmentKind::Image => {
                 let open_path = att.local_path.clone();
-                if let Some(render_img) = state.resolve_attachment_image(&att.local_path) {
+                if let markdown::InlineImage::Ready(_, render_img) =
+                    state.inline_images.resolve(&att.local_path)
+                {
                     let sz = render_img.size(0).to_pixels(1.);
                     let scale = (px(180.) / sz.width.max(sz.height)).min(1.);
                     let shown = sz.map(|s| (s * scale).max(px(36.)));
@@ -1047,13 +1072,13 @@ fn render_user_attachments(
                         .rounded(px(CONTROL_RADIUS))
                         .overflow_hidden()
                         .border_1()
-                        .border_color(color(BORDER))
+                        .border_color(surface(BORDER, cx))
                         .role(gpui::Role::Button)
                         .aria_label(format!("预览附件图片 {}", att.filename))
                         .on_click(cx.listener(move |v, _, window, cx| {
                             v.set_viewer(Some(open_path.clone()), Some(window), cx);
                         }))
-                        .child(img(render_img).w(shown.width).h(shown.height))
+                        .child(img(render_img.clone()).w(shown.width).h(shown.height))
                         .into_any_element()
                 } else {
                     div()
@@ -1062,9 +1087,9 @@ fn render_user_attachments(
                         .px(px(10.))
                         .py(px(6.))
                         .rounded(px(CONTROL_RADIUS))
-                        .bg(color(PANEL_BG))
+                        .bg(surface(PANEL_BG, cx))
                         .border_1()
-                        .border_color(color(BORDER))
+                        .border_color(surface(BORDER, cx))
                         .text_size(px(12.))
                         .child(format!("图片：{}", att.filename))
                         .into_any_element()
@@ -1085,15 +1110,15 @@ fn render_user_attachments(
                     .px(px(10.))
                     .py(px(6.))
                     .rounded(px(CONTROL_RADIUS))
-                    .bg(color(PANEL_BG))
+                    .bg(surface(PANEL_BG, cx))
                     .border_1()
-                    .border_color(color(BORDER))
+                    .border_color(surface(BORDER, cx))
                     .text_size(px(12.))
-                    .child(div().text_color(color(ACCENT_HOVER)).child(badge))
+                    .child(div().text_color(surface(ACCENT_HOVER, cx)).child(badge))
                     .child(div().max_w(px(180.)).truncate().child(att.filename.clone()))
                     .child(
                         div()
-                            .text_color(color(MUTED))
+                            .text_color(surface(MUTED, cx))
                             .child(format_bytes(att.size_bytes)),
                     )
                     .into_any_element()
@@ -1101,12 +1126,12 @@ fn render_user_attachments(
         }))
 }
 
-fn reply_header(model: &str, time: &str) -> Div {
+fn reply_header(model: &str, time: &str, cx: &gpui::App) -> Div {
     div()
         .flex()
         .items_center()
         .gap(px(8.))
-        .child(avatar(model.rsplit('/').next().unwrap_or(model)))
+        .child(avatar(model.rsplit('/').next().unwrap_or(model), cx))
         .child(
             div()
                 .flex_1()
@@ -1120,13 +1145,13 @@ fn reply_header(model: &str, time: &str) -> Div {
                 .child(
                     div()
                         .text_size(px(11.))
-                        .text_color(color(MUTED))
+                        .text_color(surface(MUTED, cx))
                         .child(time.to_owned()),
                 ),
         )
 }
 
-fn status_line(message: &ChatMessage, empty: bool) -> Option<Div> {
+fn status_line(message: &ChatMessage, empty: bool, cx: &gpui::App) -> Option<Div> {
     match message.status {
         Status::Pending => Some(
             div()
@@ -1134,7 +1159,7 @@ fn status_line(message: &ChatMessage, empty: bool) -> Option<Div> {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .text_color(color(MUTED))
+                .text_color(surface(MUTED, cx))
                 .child(Spinner::new().xsmall().color(color(ACCENT)))
                 .child(if empty {
                     "思考中…"
@@ -1157,7 +1182,7 @@ fn status_line(message: &ChatMessage, empty: bool) -> Option<Div> {
                     .debug_selector(|| selector.into())
                     .p(px(10.))
                     .rounded(px(CARD_RADIUS))
-                    .bg(color(bg))
+                    .bg(surface(bg, cx))
                     .text_color(color(fg))
                     .child(text),
             )

@@ -41,11 +41,15 @@ pub fn install_with_handler(
     menu.append(&quit).map_err(|e| e.to_string())?;
 
     let tray = TrayIconBuilder::new()
-        .with_icon(icon)
+        // Menu-bar extras must be template images: AppKit then applies the correct
+        // light/dark menu-bar tint instead of drawing a black bitmap into the bar.
+        .with_icon_templated(icon)
         .with_tooltip("Imager")
         .with_menu(Box::new(menu))
+        .with_autosave_name("com.liuliu.imager.status-item")
         // 左键单击显示窗口，右键弹出菜单
         .with_menu_on_left_click(false)
+        .with_menu_on_right_click(true)
         .build()
         .map_err(|e| e.to_string())?;
 

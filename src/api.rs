@@ -894,7 +894,7 @@ pub fn chat_body_multimodal(
 
     for turn in history {
         let mut wire_text = turn.text.clone();
-        let mut redacted_text = turn.text.clone();
+        let mut redacted_text = extract::redact_data_uris(&turn.text).into_owned();
         let mut binary_attachments = Vec::new();
 
         for att in &turn.attachments {
@@ -904,11 +904,12 @@ pub fn chat_body_multimodal(
                         format!("无法读取文本附件 {}：{e}", att.local_path.display())
                     })?;
                     wire_text.push_str(&format!("\n\n--- 附件: {} ---\n{}", att.filename, content));
-                    let preview = if content.chars().count() > 2000 {
-                        let truncated: String = content.chars().take(2000).collect();
-                        format!("{truncated}...\n(剩余文本已截断)")
+                    // 先脱敏再截断，防止内联图片占满预览或留下不完整的数据前缀。
+                    let content = extract::redact_data_uris(&content);
+                    let preview = if let Some((end, _)) = content.char_indices().nth(2000) {
+                        format!("{}...\n(剩余文本已截断)", &content[..end])
                     } else {
-                        content
+                        content.into_owned()
                     };
                     redacted_text
                         .push_str(&format!("\n\n--- 附件: {} ---\n{}", att.filename, preview));
@@ -1005,7 +1006,7 @@ pub fn chat_body_multimodal(
 
             if !system.is_empty() {
                 wire_body["instructions"] = json!(system);
-                redacted_body["instructions"] = json!(system);
+                redacted_body["instructions"] = json!(extract::redact_data_uris(system));
             }
             if let Some(t) = params.temperature {
                 wire_body["temperature"] = json!(t);
@@ -1028,7 +1029,9 @@ pub fn chat_body_multimodal(
 
             if !system.is_empty() {
                 wire_messages.push(json!({ "role": "system", "content": system }));
-                redacted_messages.push(json!({ "role": "system", "content": system }));
+                redacted_messages.push(
+                    json!({ "role": "system", "content": extract::redact_data_uris(system) }),
+                );
             }
 
             for turn in processed {
@@ -1249,7 +1252,7 @@ pub fn chat_body_multimodal(
 
             if !system.is_empty() {
                 wire_body["system"] = json!(system);
-                redacted_body["system"] = json!(system);
+                redacted_body["system"] = json!(extract::redact_data_uris(system));
             }
             if has_thinking {
                 wire_body["thinking"] = json!({
@@ -1759,4 +1762,58 @@ pub fn stream_chat_with_control(
         out.error = Some("连接提前结束，回复可能不完整".into());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m5_redact_data_uris_without_changing_wire_or_surrounding_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("box.json");
+        let payload = "YWJjZGVm".repeat(320);
+        let receipt = format!(r#"{{"箱规":{{"图":"data:image/png;base64,{payload}","数量":8}}}}"#);
+        std::fs::write(&path, &receipt).unwrap();
+        let history = [
+            ChatTurn {
+                role: Role::User,
+                text: "需补货 24 件。".into(),
+                attachments: vec![],
+            },
+            ChatTurn {
+                role: Role::Assistant,
+                text: "图例 ![箱](data:image/webp;base64,Ym94) 已登记。".into(),
+                attachments: vec![],
+            },
+            ChatTurn {
+                role: Role::User,
+                text: "根据箱规计算整箱数。".into(),
+                attachments: vec![ChatAttachmentRef {
+                    kind: AttachmentKind::Text,
+                    filename: "box.json".into(),
+                    mime_type: "text/plain".into(),
+                    local_path: path,
+                    size_bytes: receipt.len() as u64,
+                }],
+            },
+        ];
+        for kind in ProviderKind::ALL {
+            let (wire, snapshot) = chat_body_multimodal(
+                kind,
+                "inventory",
+                "参考资料：DATA:application/pdf;charset=UTF-8;BASE64,cGRm",
+                &history,
+                &ChatParams::default(),
+            )
+            .unwrap();
+            let snapshot = snapshot.to_string();
+            for encoded in ["Ym94", "cGRm", "YWJjZGVm"] {
+                assert!(wire.to_string().contains(encoded));
+                assert!(!snapshot.contains(encoded), "{kind:?}");
+            }
+            assert!(snapshot.contains("已登记") && snapshot.contains("数量"));
+            assert_eq!(snapshot.matches("[内联数据已省略]").count(), 3);
+        }
+    }
 }

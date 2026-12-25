@@ -9,8 +9,11 @@ pub fn format_conversation_markdown(
     messages: &[ChatMessage],
 ) -> String {
     let mut out = format!(
-        "# {}\n\n- 助手：{}\n- 更新时间：{}\n\n---\n\n",
-        conversation.title, assistant.name, conversation.updated_at
+        "# {}\n\n- 助手：{}\n- 更新时间：{}\n- 导出时间：{}\n\n---\n\n",
+        conversation.title,
+        assistant.name,
+        conversation.updated_at,
+        chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
     );
 
     for m in messages {

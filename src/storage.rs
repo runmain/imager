@@ -1,7 +1,7 @@
 //! 图片字节处理：base64 解码、格式识别、不覆盖地落盘、`~` 展开。
 
 use std::fs::OpenOptions;
-use std::io::{Cursor, ErrorKind, Write};
+use std::io::{Cursor, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
@@ -158,20 +158,49 @@ pub fn save_image(
     unreachable!("unbounded range")
 }
 
+fn text_extension(filename: &str) -> Option<&str> {
+    const EXTENSIONS: &[&str] = &[
+        "txt", "md", "markdown", "rst", "log", "csv", "tsv", "json", "jsonl", "xml", "yaml", "yml",
+        "toml", "sql", "html", "htm", "css", "scss", "less", "js", "jsx", "ts", "tsx", "vue",
+        "svelte", "py", "rs", "go", "java", "kt", "kts", "swift", "c", "h", "cpp", "cc", "cxx",
+        "hpp", "cs", "sh", "bash", "zsh", "ps1", "php", "rb", "lua", "r", "scala", "dart", "tex",
+        "diff", "patch",
+    ];
+    let ext = Path::new(filename).extension()?.to_str()?;
+    EXTENSIONS
+        .iter()
+        .any(|s| ext.eq_ignore_ascii_case(s))
+        .then_some(ext)
+}
+
+// 文件只读最长魔数所需的 12 字节即可判定上限；剪贴板复用同一规则。
+fn attachment_limit(filename: &str, header: &[u8], len: u64) -> Result<(), String> {
+    if len == 0 {
+        return Err("附件为空文件，无法添加".into());
+    }
+    let (label, limit) = if detect_format(header).is_some() {
+        ("图片", MAX_IMAGE_BYTES)
+    } else if header.starts_with(b"%PDF-") {
+        ("PDF", MAX_PDF_BYTES)
+    } else if text_extension(filename).is_some() {
+        ("文本附件", MAX_TEXT_BYTES)
+    } else {
+        return Err("不支持的文件类型或无法识别的二进制文件".into());
+    };
+    if len > limit as u64 {
+        return Err(format!("{label}超过 {} MB 上限", limit / (1024 * 1024)));
+    }
+    Ok(())
+}
+
 /// 保存附件字节到指定目录，自动校验文件类型与大小，并以不覆盖的方式原子落盘。
 pub fn save_attachment_bytes(
     dir: &Path,
     filename: &str,
     bytes: &[u8],
 ) -> Result<SavedAttachment, String> {
-    if bytes.is_empty() {
-        return Err("附件为空文件，无法添加".to_string());
-    }
-
+    attachment_limit(filename, bytes, bytes.len() as u64)?;
     let (kind, mime_type, width, height, ext) = if let Some(fmt) = detect_format(bytes) {
-        if bytes.len() > MAX_IMAGE_BYTES {
-            return Err("图片超过 20 MB 上限".to_string());
-        }
         let mime = match fmt {
             ImageFormat::Png => "image/png",
             ImageFormat::Jpeg => "image/jpeg",
@@ -188,9 +217,6 @@ pub fn save_attachment_bytes(
         };
         (AttachmentKind::Image, mime.to_string(), w, h, fmt.ext())
     } else if bytes.starts_with(b"%PDF-") {
-        if bytes.len() > MAX_PDF_BYTES {
-            return Err("PDF 超过 20 MB 上限".to_string());
-        }
         (
             AttachmentKind::Pdf,
             "application/pdf".to_string(),
@@ -198,23 +224,17 @@ pub fn save_attachment_bytes(
             None,
             "pdf",
         )
-    } else if !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() {
-        if bytes.len() > MAX_TEXT_BYTES {
-            return Err("文本附件超过 2 MB 上限".to_string());
+    } else {
+        if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
+            return Err("文本附件必须为 UTF-8 编码，且不含二进制内容".into());
         }
-        let fallback_ext = Path::new(filename)
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("txt");
         (
             AttachmentKind::Text,
             "text/plain".to_string(),
             None,
             None,
-            fallback_ext,
+            text_extension(filename).ok_or("不支持的文本附件扩展名")?,
         )
-    } else {
-        return Err("不支持的文件类型或无法识别的二进制文件".to_string());
     };
 
     std::fs::create_dir_all(dir).map_err(|e| format!("无法创建附件目录 {}：{e}", dir.display()))?;
@@ -277,12 +297,49 @@ pub fn save_attachment_bytes(
 
 /// 从现有文件导入附件，绝不修改或删除源文件。
 pub fn import_attachment_file(dir: &Path, src: &Path) -> Result<SavedAttachment, String> {
+    import_attachment_with_budget(dir, src, u64::MAX)
+}
+
+pub(crate) fn check_attachment_budget(len: u64, remaining: u64) -> Result<(), String> {
+    if len > remaining {
+        return Err(format!(
+            "单条消息附件总大小不能超过 {} MB",
+            MAX_TOTAL_ATTACHMENT_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn import_attachment_with_budget(
+    dir: &Path,
+    src: &Path,
+    remaining: u64,
+) -> Result<SavedAttachment, String> {
     let filename = src
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("attachment");
-    let bytes =
-        std::fs::read(src).map_err(|e| format!("无法读取源附件文件 {}：{e}", src.display()))?;
+    let read_error = |e| format!("无法读取源附件文件 {}：{e}", src.display());
+    if !std::fs::metadata(src).map_err(read_error)?.is_file() {
+        return Err("请选择普通文件作为附件".into());
+    }
+    let mut file = std::fs::File::open(src).map_err(read_error)?;
+    let len = file.metadata().map_err(read_error)?.len();
+    check_attachment_budget(len, remaining)?;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(12)
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
+    attachment_limit(filename, &bytes, len)?;
+    // 按打开时的大小限读，多读一个字节以识别导入期间的增长。
+    let rest = len.saturating_sub(bytes.len() as u64);
+    file.take(rest + 1)
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
+    if bytes.len() as u64 != len {
+        return Err("读取期间附件大小已变更，请重新添加".into());
+    }
     save_attachment_bytes(dir, filename, &bytes)
 }
 
@@ -361,6 +418,45 @@ mod tests {
         assert_eq!(MAX_TEXT_BYTES, 2 * 1024 * 1024);
         assert_eq!(MAX_ATTACHMENTS_PER_MESSAGE, 10);
         assert_eq!(MAX_TOTAL_ATTACHMENT_BYTES, 40 * 1024 * 1024);
+    }
+
+    #[test]
+    fn m5_attachment_type_is_not_inferred_from_utf8_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("attachments");
+        let text = "品名,库存\n冷藏箱,60\n".as_bytes();
+        for name in [
+            "inventory.pdf",
+            "inventory.png",
+            "inventory.bin",
+            "inventory",
+        ] {
+            assert!(save_attachment_bytes(&dir, name, text).is_err(), "{name}");
+        }
+        assert!(save_attachment_bytes(&dir, "notes.txt", &[0xc3, 0x28]).is_err());
+        assert!(save_attachment_bytes(&dir, "notes.md", b"a\0b").is_err());
+        assert!(!dir.exists());
+        for name in ["inventory.CSV", "notes.md", "report.rs"] {
+            let saved = save_attachment_bytes(&dir, name, text).unwrap();
+            assert_eq!(saved.kind, AttachmentKind::Text);
+            assert_eq!(std::fs::read(saved.local_path).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn m5_attachment_oversize_is_rejected_before_validating_the_body() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("attachments");
+        let path = tmp.path().join("long.txt");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_TEXT_BYTES as u64 + 1).unwrap();
+        assert!(
+            import_attachment_file(&dir, &path)
+                .unwrap_err()
+                .contains("2 MB")
+        );
+        assert!(!dir.exists());
+        assert_eq!(file.metadata().unwrap().len(), MAX_TEXT_BYTES as u64 + 1);
     }
 
     #[test]

@@ -1799,3 +1799,88 @@ fn m5_topic_state_partial_selection_and_fork_keep_options() {
     assert!(!off(fork.id));
     assert!(off(id));
 }
+
+#[test]
+fn m5_desktop_search_image_explanation_centers_literal_match() {
+    let (_dir, path) = fresh();
+    let (db, _) = Db::open(&path).unwrap();
+    let t = db.create_topic().unwrap();
+    let pid = db
+        .add_provider("仓储设计", "", "", ProviderKind::OpenAI)
+        .unwrap();
+    let user = db
+        .add_user_message(
+            t.id,
+            "物流箱标识",
+            &SentRequest {
+                provider_id: pid,
+                model_id: "img".into(),
+                size: "1024x1024".into(),
+                request_json: "{}".into(),
+            },
+        )
+        .unwrap();
+    let reply = db.add_pending_assistant(t.id, user).unwrap();
+    let note = format!(
+        "{} 冷藏标识 Zone_20% 已留白。",
+        "蓝色物流箱配橙色标签。".repeat(10)
+    );
+    db.finish_assistant_ex(
+        reply,
+        &AssistantResult {
+            status: Status::Success,
+            http_status: None,
+            response_body: None,
+            error: None,
+            images: vec![],
+            failures: vec![],
+        },
+        Some(&note),
+    )
+    .unwrap();
+    let hits = db.search("zone_20%", 50).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, t.id);
+    assert!(hits[0].snippet.contains("Zone_20%"));
+    assert!(hits[0].snippet.chars().count() <= 82);
+    assert!(db.search("Zone___%", 50).unwrap().is_empty());
+    assert_eq!(db.search("物流箱", 50).unwrap().len(), 1);
+}
+
+#[test]
+fn m5_inline_shared_attachment_survives_source_deletion() {
+    let (_dir, path) = fresh();
+    let (db, _) = Db::open(&path).unwrap();
+    let pid = db
+        .add_provider("仓库", "", "", ProviderKind::OpenAI)
+        .unwrap();
+    let cid = db.create_conversation(1).unwrap().id;
+    let bytes = b"stock\n76";
+    let file =
+        imageclient::storage::save_attachment_bytes(&db.attachments_dir(), "stock.csv", bytes)
+            .unwrap();
+    let mid = db
+        .add_chat_user_with_attachments(
+            cid,
+            "复核库存",
+            pid,
+            "chat",
+            "{}",
+            &[imageclient::db::NewAttachment {
+                kind: file.kind,
+                filename: "stock.csv".into(),
+                mime_type: file.mime_type,
+                local_path: file.local_path.display().to_string(),
+                size_bytes: file.size_bytes,
+                width: None,
+                height: None,
+            }],
+        )
+        .unwrap();
+    let fork = db.fork_conversation_up_to(cid, mid).unwrap();
+    db.delete_chat_message(mid).unwrap();
+    assert!(db.list_chat_messages(cid).unwrap().is_empty());
+    let shared = &db.list_chat_messages(fork.id).unwrap()[0].attachments[0];
+    assert_eq!(std::path::Path::new(&shared.local_path), file.local_path);
+    assert_eq!(std::fs::read(&shared.local_path).unwrap(), bytes);
+}

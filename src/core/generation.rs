@@ -14,6 +14,16 @@ pub(crate) struct ImageRetry {
     target: crate::db::Message,
     args: GenerationDispatchArgs,
 }
+
+pub(crate) struct PendingImageSend {
+    pub(crate) topic_id: i64,
+    pub(crate) draft: Option<i64>,
+    pub(crate) prompt: String,
+    pub(crate) sent: SentRequest,
+    pub(crate) mode: ImageMode,
+    pub(crate) stored_refs: Vec<ReferenceRecord>,
+    args: GenerationDispatchArgs,
+}
 impl ImageRetry {
     pub(crate) fn affected(&self) -> usize {
         self.original
@@ -558,7 +568,6 @@ impl AppCore {
             },
         };
         let size = self.chat_size.clone();
-        let mode = self.image_mode;
         let count = self.image_count.clamp(1, 4);
 
         let ImageInput {
@@ -643,43 +652,99 @@ impl AppCore {
         {
             return self.report(err);
         }
-        let user_id = match self.db.add_user_message_ex(
+        let pending = PendingImageSend {
             topic_id,
-            &prompt,
-            &sent,
-            effective_mode,
-            &stored_refs,
+            draft,
+            prompt,
+            sent,
+            mode: effective_mode,
+            stored_refs,
+            args: GenerationDispatchArgs {
+                topic_id,
+                user_id: 0,
+                provider_id,
+                model,
+                prompt: wire_prompt,
+                size,
+                mode: effective_mode,
+                count,
+                references: effective_refs,
+                mask: draft_mask,
+                history,
+            },
+        };
+        if self.needs_image_send_consent(topic_id, provider_id, effective_mode) {
+            self.image_send_prompt = Some(pending);
+            return;
+        }
+        self.commit_image_send(pending);
+    }
+
+    fn commit_image_send(&mut self, mut pending: PendingImageSend) {
+        let user_id = match self.db.add_user_message_ex(
+            pending.topic_id,
+            &pending.prompt,
+            &pending.sent,
+            pending.mode,
+            &pending.stored_refs,
         ) {
             Ok(id) => id,
             Err(err) => return self.report(err),
         };
-
-        if let Err(err) =
-            self.db
-                .set_topic_selection_ex(topic_id, provider_id, &model, &size, mode, count)
-        {
+        pending.args.user_id = user_id;
+        if let Err(err) = self.db.set_topic_selection_ex(
+            pending.topic_id,
+            pending.args.provider_id,
+            &pending.args.model,
+            &pending.args.size,
+            pending.mode,
+            pending.args.count,
+        ) {
             self.report(err);
         }
-
-        self.topic_drafts.clear_active(draft);
-        self.topic_references_draft.clear_active(draft);
-        self.current_topic = Some(topic_id);
+        self.topic_drafts.clear_active(pending.draft);
+        self.topic_references_draft.clear_active(pending.draft);
+        self.current_topic = Some(pending.topic_id);
         self.topic_drafts.on_select(self.current_topic);
         self.topic_references_draft.on_select(self.current_topic);
+        self.dispatch_generation(pending.args);
+    }
 
-        self.dispatch_generation(GenerationDispatchArgs {
-            topic_id,
-            user_id,
-            provider_id,
-            model,
-            prompt: wire_prompt,
-            size,
-            mode: effective_mode,
-            count,
-            references: effective_refs,
-            mask: draft_mask,
-            history,
-        });
+    fn needs_image_send_consent(&self, topic_id: i64, provider_id: i64, mode: ImageMode) -> bool {
+        if !self.image_carry_context || !matches!(mode, ImageMode::Chat | ImageMode::Edit) {
+            return false;
+        }
+        // 助手消息由 `add_pending_assistant` 创建时尚未带供应商字段；跨供应商判断应以
+        // 每轮已持久化的用户请求为准，不能把所有历史助手的 NULL provider_id 误判为跨供应商。
+        successful_rounds(&self.messages, topic_id, None)
+            .any(|(user, _assistant)| user.provider_id != Some(provider_id))
+    }
+
+    pub(crate) fn image_send_consent_details(&self) -> Option<(String, String, usize, usize)> {
+        let pending = self.image_send_prompt.as_ref()?;
+        let provider = self.provider(pending.args.provider_id)?.name.clone();
+        let rounds = pending.args.history.len().saturating_sub(1) / 2;
+        let refs = pending
+            .args
+            .history
+            .iter()
+            .map(|turn| turn.attachments.len())
+            .sum();
+        Some((provider, pending.args.model.clone(), rounds, refs))
+    }
+
+    pub fn confirm_image_send(&mut self) {
+        let Some(pending) = self.image_send_prompt.take() else {
+            return;
+        };
+        if self.current_topic != Some(pending.topic_id) {
+            return self.report("话题已变化，请重新发送");
+        }
+        self.commit_image_send(pending);
+    }
+
+    pub fn cancel_image_send(&mut self) {
+        self.image_send_prompt = None;
     }
 
     /// 用某条用户消息重新生成，成功后替换已确认的后续历史。

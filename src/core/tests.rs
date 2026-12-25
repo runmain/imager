@@ -1008,8 +1008,19 @@ fn m4_search_jump_theme_and_markdown_export() {
 
     // Export Markdown and verify structure & zero request_json / API key leak
     let md_path = dir.path().join("exported.md");
+    let before = chrono::Local::now().timestamp();
     app.export_current_conversation(&md_path).unwrap();
     let md = std::fs::read_to_string(&md_path).unwrap();
+    let exported = md
+        .lines()
+        .find_map(|s| s.strip_prefix("- 导出时间："))
+        .expect("缺少实际导出时间");
+    let stamp = chrono::DateTime::parse_from_rfc3339(exported)
+        .unwrap()
+        .timestamp();
+    assert!((before..=chrono::Local::now().timestamp()).contains(&stamp));
+    let saved = app.conversations.iter().find(|c| c.id == conv.id).unwrap();
+    assert!(md.contains(&format!("更新时间：{}", saved.updated_at)));
     assert!(md.contains("# 并发排查"));
     assert!(md.contains("代码专家"));
     assert!(md.contains("lock.rs"));
@@ -1105,6 +1116,70 @@ fn m3_generate_and_edit_auto_carry_previous_image_context() {
         .unwrap();
     assert_eq!(u3.mode, ImageMode::Generate);
     assert!(u3.references.is_empty());
+}
+
+#[test]
+fn m5_cross_provider_image_history_requires_consent_before_write() {
+    use crate::db::{AssistantResult, ImageMode, SentRequest};
+
+    let (_dir, mut app) = fixture();
+    let first = app.providers[0].id;
+    let second = app
+        .db
+        .add_provider("第二供应商", "", "", ProviderKind::OpenAI)
+        .unwrap();
+    app.db
+        .set_provider_models(second, &["chat-2".into()])
+        .unwrap();
+    app.reload_providers();
+    app.new_topic();
+    let topic = app.current_topic.unwrap();
+    let user = app
+        .db
+        .add_user_message(
+            topic,
+            "首轮视觉需求",
+            &SentRequest {
+                provider_id: first,
+                model_id: "chat-1".into(),
+                size: "1024x1024".into(),
+                request_json: "{}".into(),
+            },
+        )
+        .unwrap();
+    let assistant = app.db.add_pending_assistant(topic, user).unwrap();
+    app.db
+        .finish_assistant_ex(
+            assistant,
+            &AssistantResult {
+                status: Status::Success,
+                http_status: Some(200),
+                response_body: Some("{}".into()),
+                error: None,
+                failures: vec![],
+                images: vec![],
+            },
+            Some("首轮回复"),
+        )
+        .unwrap();
+    app.reload_messages();
+    app.set_image_mode(ImageMode::Chat);
+    app.set_image_model((second, "chat-2".into()));
+    *topic_text(&mut app) = "第二轮需求".into();
+    let before = app.db.list_messages(topic).unwrap();
+
+    app.send();
+    assert!(app.image_send_prompt.is_some());
+    assert_eq!(app.db.list_messages(topic).unwrap(), before);
+
+    app.cancel_image_send();
+    assert!(app.image_send_prompt.is_none());
+    assert_eq!(app.db.list_messages(topic).unwrap(), before);
+
+    app.send();
+    app.confirm_image_send();
+    assert!(app.image_send_prompt.is_none());
+    assert_eq!(app.db.list_messages(topic).unwrap().len(), before.len() + 2);
 }
 
 // multimodal-chat-and-image-edit AC-008 / BN-006
@@ -1244,4 +1319,29 @@ fn m5_topic_state_each_topic_restores_carry_without_inheriting_previous() {
     assert!(app.image_carry_context);
     app.select_topic(Some(id));
     assert!(!app.image_carry_context);
+}
+
+#[test]
+fn m5_attachment_total_checked_before_import_and_copy() {
+    let (dir, mut app) = fixture();
+    let path = dir.path().join("inventory.csv");
+    let text = b"stock,days\n60,5\n";
+    std::fs::write(&path, text).unwrap();
+    let active = app.current_conversation;
+    let limit = storage::MAX_TOTAL_ATTACHMENT_BYTES as u64;
+    assert!(app.add_chat_attachment_bytes("stock.csv", text));
+    app.chat_attachments_draft.get_mut(active)[0].size_bytes = limit - text.len() as u64 + 1;
+    // 拒绝的附件不可触及落盘目录。
+    let copies = app.db.attachments_dir();
+    std::fs::rename(&copies, dir.path().join("existing")).unwrap();
+    assert!(!app.add_chat_attachment_file(&path));
+    assert!(app.banner.as_deref().unwrap().contains("40 MB"));
+    assert!(!copies.exists());
+    assert_eq!(app.chat_attachments_draft.get(active).len(), 1);
+    app.chat_attachments_draft.get_mut(active)[0].size_bytes -= 1;
+    assert!(app.add_chat_attachment_file(&path));
+    assert_eq!(app.chat_attachments_draft.total_bytes(active), limit);
+    assert!(!app.add_chat_attachment_bytes("extra.txt", b"x"));
+    assert_eq!(std::fs::read_dir(&copies).unwrap().count(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), text);
 }

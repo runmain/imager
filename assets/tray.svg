@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44" viewBox="0 0 44 44">
+  <!-- 44 px artwork is rendered at 22 pt on a Retina menu bar. The alpha channel is
+       intentionally monochrome so macOS can recolour it in light and dark modes. -->
+  <g fill="none" stroke="#000" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+    <!-- image frame -->
+    <rect x="7.5" y="10.5" width="25" height="23" rx="4.5"/>
+    <!-- sun -->
+    <circle cx="25.5" cy="17.5" r="2.2" fill="#000" stroke="none"/>
+    <!-- landscape -->
+    <path d="M9.5 30.5 16.2 23l5.3 5.2 3.6-3.6 5.4 5.9"/>
+    <!-- generated-image sparkle -->
+    <path d="M34.7 7.2c.45 2.7 1.45 3.7 4.15 4.15-2.7.45-3.7 1.45-4.15 4.15-.45-2.7-1.45-3.7-4.15-4.15 2.7-.45 3.7-1.45 4.15-4.15Z" fill="#000" stroke="none"/>
+    <path d="M37.2 21.2c.25 1.5.8 2.05 2.3 2.3-1.5.25-2.05.8-2.3 2.3-.25-1.5-.8-2.05-2.3-2.3 1.5-.25 2.05-.8 2.3-2.3Z" fill="#000" stroke="none"/>
+  </g>
+</svg>

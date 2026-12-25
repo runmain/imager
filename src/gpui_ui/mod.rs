@@ -240,9 +240,7 @@ impl ImagerView {
                 if cx
                     .update(|window, cx| match event {
                         crate::tray::TrayEvent::Show => {
-                            crate::tray::set_dock_visible(true);
-                            cx.activate(true);
-                            window.activate_window();
+                            restore_main_window(window, cx);
                         }
                         crate::tray::TrayEvent::Quit => cx.quit(),
                     })
@@ -269,6 +267,13 @@ impl ImagerView {
             .unwrap_or(true)
         });
     }
+}
+
+#[cfg(target_os = "macos")]
+fn restore_main_window(window: &mut Window, cx: &mut App) {
+    crate::tray::set_dock_visible(true);
+    cx.activate(true);
+    window.activate_window();
 }
 
 #[cfg(target_os = "macos")]
@@ -378,7 +383,7 @@ impl Render for ImagerView {
                 .gap(px(12.))
                 .px(px(16.))
                 .py(px(10.))
-                .bg(color(WARN_BG))
+                .bg(surface(WARN_BG, cx))
                 .text_color(color(WARN))
                 .child(
                     div()
@@ -449,49 +454,60 @@ impl Render for ImagerView {
                     cx.stop_propagation();
                     return;
                 }
-                if cmd && e.keystroke.key == "w" && !view.has_modal() && view.viewer.is_none() {
-                    match view.core.page {
-                        Page::Chat if view.core.current_topic.is_some() => {
-                            view.core.select_topic(None);
-                            view.sync_composers(window, cx);
-                            cx.notify();
+                let key = e.keystroke.key.as_str();
+                let settings_dialog =
+                    view.core.new_provider.is_some() || view.core.models_dialog.is_some();
+                // 与浮层绘制顺序一致：只关闭最上层，输入框仍可接收编辑快捷键。
+                if view.viewer.is_some() || settings_dialog || view.has_modal() {
+                    if key == "escape" || (cmd && key == "w") {
+                        if view.viewer.is_some() {
+                            viewer::close(view, window, cx);
+                        } else if settings_dialog {
+                            settings_page::close_dialog(view, window, cx);
+                        } else {
+                            view.cancel_modal(window, cx);
                         }
-                        Page::Talk if view.core.current_conversation.is_some() => {
-                            view.core.select_conversation(None);
-                            view.sync_composers(window, cx);
-                            cx.notify();
+                        cx.stop_propagation();
+                    } else if cmd && matches!(key, "1" | "2" | "3" | "n" | "k" | ",") {
+                        if key == "k"
+                            && view.search_modal.is_some()
+                            && !settings_dialog
+                            && view.viewer.is_none()
+                        {
+                            view.cancel_modal(window, cx);
                         }
-                        _ => {}
+                        cx.stop_propagation();
                     }
-                    cx.stop_propagation();
                     return;
                 }
-                if cmd && e.keystroke.key == "," && view.viewer.is_none() {
-                    if view.has_modal() {
-                        view.cancel_modal(window, cx);
-                    }
-                    view.navigate(Page::Settings, cx);
-                    cx.stop_propagation();
+                if !cmd {
                     return;
                 }
-                if cmd && e.keystroke.key == "k" && view.viewer.is_none() {
-                    if view.search_modal.is_some() {
-                        view.cancel_modal(window, cx);
-                    } else {
+                match key {
+                    "w" => {
+                        match view.core.page {
+                            Page::Chat if view.core.current_topic.is_some() => {
+                                view.core.select_topic(None);
+                                view.sync_composers(window, cx);
+                                cx.notify();
+                            }
+                            Page::Talk if view.core.current_conversation.is_some() => {
+                                view.core.select_conversation(None);
+                                view.sync_composers(window, cx);
+                                cx.notify();
+                            }
+                            _ => {}
+                        }
+                        cx.stop_propagation();
+                    }
+                    "," => {
+                        view.navigate(Page::Settings, cx);
+                        cx.stop_propagation();
+                    }
+                    "k" => {
                         view.open_search(window, cx);
+                        cx.stop_propagation();
                     }
-                    cx.stop_propagation();
-                    return;
-                }
-                if e.keystroke.key == "escape" && view.has_modal() {
-                    view.cancel_modal(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if !cmd || view.has_modal() || view.viewer.is_some() {
-                    return;
-                }
-                match e.keystroke.key.as_str() {
                     "1" => {
                         view.navigate(Page::Chat, cx);
                         cx.stop_propagation();
@@ -615,35 +631,42 @@ fn clipboard_image(path: &Path) -> Result<gpui::Image, String> {
 pub fn run_app(db_path: PathBuf) -> Result<(), String> {
     let (db, backup) =
         Db::open(&db_path).map_err(|err| format!("无法打开数据库 {}：{err}", db_path.display()))?;
-    gpui_platform::application()
-        .with_assets(ImagerAssets)
-        .run(move |cx| {
-            gpui_component::init(cx);
-            let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(900.), px(600.))),
-                titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("Imager".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            cx.open_window(options, move |window, cx| {
-                window.set_window_title("Imager");
-                let view = cx.new(|cx| ImagerView::new(db, backup, window, cx));
-                #[cfg(target_os = "macos")]
-                view.update(cx, |view, cx| view.install_tray(window, cx));
-                cx.new(|cx| gpui_component::Root::new(view, window, cx))
-            })
-            .detach_and_log_err(cx);
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
+    let application = gpui_platform::application().with_assets(ImagerAssets);
+    #[cfg(target_os = "macos")]
+    application.on_reopen(|cx| {
+        if let Some(handle) = cx.windows().into_iter().next() {
+            let _ = handle.update(cx, |_, window, cx| restore_main_window(window, cx));
+        } else {
             cx.activate(true);
-        });
+        }
+    });
+    application.run(move |cx| {
+        gpui_component::init(cx);
+        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(900.), px(600.))),
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some("Imager".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        cx.open_window(options, move |window, cx| {
+            window.set_window_title("Imager");
+            let view = cx.new(|cx| ImagerView::new(db, backup, window, cx));
+            #[cfg(target_os = "macos")]
+            view.update(cx, |view, cx| view.install_tray(window, cx));
+            cx.new(|cx| gpui_component::Root::new(view, window, cx))
+        })
+        .detach_and_log_err(cx);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.activate(true);
+    });
     Ok(())
 }

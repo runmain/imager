@@ -187,7 +187,12 @@ fn model_picker(
         .items_center()
         .gap(px(8.))
         .when(window.viewport_size().width >= px(1040.), |d| {
-            d.child(div().flex_none().text_color(color(MUTED)).child("模型"))
+            d.child(
+                div()
+                    .flex_none()
+                    .text_color(surface(MUTED, cx))
+                    .child("模型"),
+            )
         })
         .child(
             div()
@@ -290,15 +295,20 @@ fn options(view: &mut ImagerView, window: &mut Window, cx: &mut Context<ImagerVi
         h.update(cx, |i, cx| i.set_value(pair.1.clone(), window, cx));
         state.size_revision = Some(pair);
     }
-    let sizes = segmented_track().children(SIZES.iter().map(|&size| {
-        segment(size, size.replace('x', "×"), view.core.chat_size == size)
-            .w(px(82.))
-            .text_size(px(12.))
-            .on_click(cx.listener(move |v, _, _, cx| {
-                v.core.set_image_size(size.into());
-                v.image_state.size_revision = None;
-                cx.notify();
-            }))
+    let sizes = segmented_track(cx).children(SIZES.iter().map(|&size| {
+        segment(
+            size,
+            size.replace('x', "×"),
+            view.core.chat_size == size,
+            cx,
+        )
+        .w(px(82.))
+        .text_size(px(12.))
+        .on_click(cx.listener(move |v, _, _, cx| {
+            v.core.set_image_size(size.into());
+            v.image_state.size_revision = None;
+            cx.notify();
+        }))
     }));
     let dimension = |state: &Entity<InputState>, key: &'static str, label: &'static str| {
         div()
@@ -325,10 +335,15 @@ fn options(view: &mut ImagerView, window: &mut Window, cx: &mut Context<ImagerVi
         .gap(px(12.))
         .px(px(16.))
         .border_b_1()
-        .border_color(color(BORDER_LIGHT))
+        .border_color(surface(BORDER_LIGHT, cx))
         .child(div().flex_1().min_w_0().child(picker))
         .when(window.viewport_size().width >= px(1040.), |d| {
-            d.child(div().flex_none().text_color(color(MUTED)).child("尺寸"))
+            d.child(
+                div()
+                    .flex_none()
+                    .text_color(surface(MUTED, cx))
+                    .child("尺寸"),
+            )
         })
         .child(sizes)
         .child(
@@ -339,7 +354,7 @@ fn options(view: &mut ImagerView, window: &mut Window, cx: &mut Context<ImagerVi
                 .gap(px(5.))
                 .on_action(|_: &Enter, _, cx| cx.stop_propagation())
                 .child(dimension(w, "custom-width", "自定义宽度"))
-                .child(div().text_color(color(MUTED)).child("×"))
+                .child(div().text_color(surface(MUTED, cx)).child("×"))
                 .child(dimension(h, "custom-height", "自定义高度")),
         )
 }
@@ -355,13 +370,13 @@ const ASPECT_PRESETS: &[(&str, &str, &str)] = &[
 fn mode_bar(view: &ImagerView, cx: &mut Context<ImagerView>) -> Div {
     let mode = view.core.image_mode;
     let count = view.core.image_count;
-    let mode_switch = segmented_track().children(ImageMode::ALL.into_iter().map(|m| {
+    let mode_switch = segmented_track(cx).children(ImageMode::ALL.into_iter().map(|m| {
         let id = match m {
             ImageMode::Generate => "image-mode-generate",
             ImageMode::Edit => "image-mode-edit",
             ImageMode::Chat => "image-mode-chat",
         };
-        segment(id, m.label(), mode == m)
+        segment(id, m.label(), mode == m, cx)
             .w(px(54.))
             .on_click(cx.listener(move |v, _, _, cx| {
                 v.core.set_image_mode(m);
@@ -399,7 +414,8 @@ fn mode_bar(view: &ImagerView, cx: &mut Context<ImagerView>) -> Div {
                     .ghost()
                     .selected(selected)
                     .when(selected, |b| {
-                        b.bg(color(ACCENT_BG)).text_color(color(ACCENT_HOVER))
+                        b.bg(surface(ACCENT_BG, cx))
+                            .text_color(surface(ACCENT_HOVER, cx))
                     })
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.core.set_image_size(dim.into());
@@ -414,7 +430,7 @@ fn mode_bar(view: &ImagerView, cx: &mut Context<ImagerView>) -> Div {
             .child(
                 div()
                     .text_size(px(12.))
-                    .text_color(color(MUTED))
+                    .text_color(surface(MUTED, cx))
                     .child("张数"),
             )
             .children((1u8..=4u8).map(|n| {
@@ -435,7 +451,8 @@ fn mode_bar(view: &ImagerView, cx: &mut Context<ImagerView>) -> Div {
                     .ghost()
                     .selected(count == n)
                     .when(count == n, |b| {
-                        b.bg(color(ACCENT_BG)).text_color(color(ACCENT_HOVER))
+                        b.bg(surface(ACCENT_BG, cx))
+                            .text_color(surface(ACCENT_HOVER, cx))
                     })
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.core.set_image_count(n);
@@ -462,7 +479,8 @@ fn mode_bar(view: &ImagerView, cx: &mut Context<ImagerView>) -> Div {
             .ghost()
             .selected(carrying)
             .when(carrying, |b| {
-                b.bg(surface(ACCENT_BG, cx)).text_color(color(ACCENT_HOVER))
+                b.bg(surface(ACCENT_BG, cx))
+                    .text_color(surface(ACCENT_HOVER, cx))
             })
             .tooltip("开启后可沿用成功轮次的要求和上图；关闭后只发送本次输入")
             .on_click(cx.listener(|v, _, _, cx| {
@@ -479,6 +497,13 @@ pub(super) fn decode_image(
     thumbnail: bool,
 ) -> Result<(Arc<RenderImage>, bool), String> {
     let image = image::open(path).map_err(|e| format!("无法读取本地图片 {path}：{e}"))?;
+    Ok(render_image(image, thumbnail))
+}
+
+pub(super) fn render_image(
+    image: image::DynamicImage,
+    thumbnail: bool,
+) -> (Arc<RenderImage>, bool) {
     let reduced = thumbnail && image.width().max(image.height()) > THUMB_SIDE;
     let mut pixels = if reduced {
         image.thumbnail(THUMB_SIDE, THUMB_SIDE)
@@ -489,10 +514,10 @@ pub(super) fn decode_image(
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
-    Ok((
+    (
         Arc::new(RenderImage::new([image::Frame::new(pixels)])),
         reduced,
-    ))
+    )
 }
 
 impl ImagePageState {
@@ -568,7 +593,7 @@ fn messages(view: &mut ImagerView, cx: &mut Context<ImagerView>) -> AnyElement {
             .flex()
             .items_center()
             .justify_center()
-            .text_color(color(MUTED))
+            .text_color(surface(MUTED, cx))
             .child(if core.current_topic.is_none() {
                 "在下方输入描述，开始一个新话题"
             } else {
@@ -610,13 +635,16 @@ fn messages(view: &mut ImagerView, cx: &mut Context<ImagerView>) -> AnyElement {
             match m.role {
                 Role::User => {
                     let msg_id = m.id;
-                    let mut user_row = row.items_end().child(meta(format!(
-                        "{} · {} · {} · {}",
-                        m.mode.label(),
-                        m.model_id.as_deref().unwrap_or("—"),
-                        m.size.as_deref().unwrap_or("—"),
-                        m.created_at
-                    )));
+                    let mut user_row = row.items_end().child(meta(
+                        format!(
+                            "{} · {} · {} · {}",
+                            m.mode.label(),
+                            m.model_id.as_deref().unwrap_or("—"),
+                            m.size.as_deref().unwrap_or("—"),
+                            m.created_at
+                        ),
+                        cx,
+                    ));
                     if !m.references.is_empty() {
                         user_row = user_row.child(
                             div()
@@ -758,11 +786,11 @@ fn messages(view: &mut ImagerView, cx: &mut Context<ImagerView>) -> AnyElement {
                     }
                 }
                 Role::Assistant => {
-                    let row = row.child(meta(format!("画图 · {}", m.created_at)));
+                    let row = row.child(meta(format!("画图 · {}", m.created_at), cx));
                     match m.status {
-                        Status::Pending => {
-                            row.child(loading("生成中…").debug_selector(|| "image-pending".into()))
-                        }
+                        Status::Pending => row.child(
+                            loading("生成中…", cx).debug_selector(|| "image-pending".into()),
+                        ),
                         Status::Interrupted => row.child(
                             div()
                                 .flex()
@@ -786,9 +814,9 @@ fn messages(view: &mut ImagerView, cx: &mut Context<ImagerView>) -> AnyElement {
                                             .max_w(relative(0.85))
                                             .p(px(12.))
                                             .rounded(px(CARD_RADIUS))
-                                            .bg(color(ASSISTANT_BUBBLE))
+                                            .bg(surface(ASSISTANT_BUBBLE, cx))
                                             .border_1()
-                                            .border_color(color(ASSISTANT_BORDER))
+                                            .border_color(surface(ASSISTANT_BORDER, cx))
                                             .whitespace_normal()
                                             .child(text.to_owned()),
                                     );
@@ -811,7 +839,7 @@ fn messages(view: &mut ImagerView, cx: &mut Context<ImagerView>) -> AnyElement {
                                             .debug_selector(|| "image-partial".into())
                                             .p(px(10.))
                                             .rounded(px(CARD_RADIUS))
-                                            .bg(color(WARN_BG))
+                                            .bg(surface(WARN_BG, cx))
                                             .text_color(color(WARN))
                                             .child(format!(
                                                 "以下图片来源获取失败：\n{}",
@@ -842,21 +870,21 @@ fn messages(view: &mut ImagerView, cx: &mut Context<ImagerView>) -> AnyElement {
         .into_any_element()
 }
 
-fn meta(label: String) -> Div {
+fn meta(label: String, cx: &gpui::App) -> Div {
     div()
         .max_w_full()
         .truncate()
         .text_size(px(12.))
-        .text_color(color(MUTED))
+        .text_color(surface(MUTED, cx))
         .child(label)
 }
 
-pub(super) fn loading(label: &'static str) -> Div {
+pub(super) fn loading(label: &'static str, cx: &gpui::App) -> Div {
     div()
         .flex()
         .items_center()
         .gap(px(8.))
-        .text_color(color(MUTED))
+        .text_color(surface(MUTED, cx))
         .child(Spinner::new().small().color(color(ACCENT)))
         .child(label)
 }
@@ -916,7 +944,9 @@ fn raw_toggle(id: i64, raw: bool, cx: &Context<ImagerView>) -> Button {
     .debug_selector(|| "image-raw-toggle".into())
     .selected(raw)
     .toggled(raw)
-    .when(raw, |b| b.bg(color(ACCENT_BG)).text_color(color(ACCENT)))
+    .when(raw, |b| {
+        b.bg(surface(ACCENT_BG, cx)).text_color(color(ACCENT))
+    })
     .on_click(cx.listener(move |v, _, _, cx| {
         v.core.toggle_raw(id);
         cx.notify();
@@ -946,7 +976,7 @@ fn response_block(
         .debug_selector(|| if raw { "image-raw" } else { "image-error" }.into())
         .p(px(10.))
         .rounded(px(CARD_RADIUS))
-        .bg(color(if raw { CODE_BG } else { ERROR_BG }))
+        .bg(surface(if raw { CODE_BG } else { ERROR_BG }, cx))
         .child(
             div()
                 .flex()
@@ -956,7 +986,7 @@ fn response_block(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_color(color(if raw { MUTED } else { ERROR }))
+                        .text_color(surface(if raw { MUTED } else { ERROR }, cx))
                         .child(headline),
                 )
                 .when(m.response_body.is_some() || m.error.is_some(), |d| {
@@ -1041,7 +1071,7 @@ fn thumbnail(
                     .child(message.clone()),
             );
         }
-        _ => block = block.child(loading("正在加载图片…")),
+        _ => block = block.child(loading("正在加载图片…", cx)),
     }
     block.into_any_element()
 }

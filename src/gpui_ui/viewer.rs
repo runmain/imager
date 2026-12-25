@@ -83,7 +83,7 @@ impl ViewerState {
     }
 }
 
-fn close(view: &mut ImagerView, window: &mut Window, cx: &mut Context<ImagerView>) {
+pub(super) fn close(view: &mut ImagerView, window: &mut Window, cx: &mut Context<ImagerView>) {
     let Some(state) = view.viewer.as_mut() else {
         return;
     };
@@ -126,7 +126,7 @@ fn toolbar(state: &ViewerState, cx: &mut Context<ImagerView>) -> impl IntoElemen
             d.child(
                 div()
                     .flex_none()
-                    .text_color(color(MUTED))
+                    .text_color(surface(MUTED, cx))
                     .text_size(px(12.))
                     .child(format!("{}×{}", dims.width.0, dims.height.0)),
             )
@@ -136,7 +136,7 @@ fn toolbar(state: &ViewerState, cx: &mut Context<ImagerView>) -> impl IntoElemen
             div()
                 .flex_none()
                 .text_size(px(12.))
-                .text_color(color(MUTED))
+                .text_color(surface(MUTED, cx))
                 .child("滚轮缩放 · 拖动平移 · 双击复原"),
         )
         .child(
@@ -186,7 +186,7 @@ fn frame(
         .flex()
         .items_center()
         .justify_center()
-        .bg(color(PANEL_BG))
+        .bg(surface(PANEL_BG, cx))
         .overflow_hidden();
     let Some(image) = &state.image else {
         return if let Some(error) = &state.error {
@@ -197,7 +197,7 @@ fn frame(
                     .child(error.clone()),
             )
         } else {
-            frame.child(image_page::loading("正在加载原图…"))
+            frame.child(image_page::loading("正在加载原图…", cx))
         };
     };
     let source = image.size(0).to_pixels(1.);
@@ -272,15 +272,9 @@ pub fn render(
         .h(panel.height)
         .rounded(px(CARD_RADIUS))
         .shadow_lg()
-        .bg(color(CHAT_BG))
+        .bg(surface(CHAT_BG, cx))
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_key_down(cx.listener(|v, e: &gpui::KeyDownEvent, window, cx| {
-            if e.keystroke.key == "escape" {
-                close(v, window, cx);
-                cx.stop_propagation();
-            }
-        }))
         .child(toolbar(state, cx))
         .child(frame(state, area, cx))
         .focus_trap("viewer-panel", state.focus.as_ref()?);
